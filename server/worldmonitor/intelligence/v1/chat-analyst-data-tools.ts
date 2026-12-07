@@ -43,6 +43,7 @@ import {
   type Row,
 } from './chat-analyst-datasets';
 import { normalizePhrase } from './chat-analyst-vocabulary';
+import ISO2_TO_ISO3 from '../../../../shared/iso2-to-iso3.js';
 
 // ── Shared row helpers ───────────────────────────────────────────────────────
 
@@ -98,8 +99,8 @@ function questionWords(question: string): string[] {
 }
 
 /** Rows that share the most words with the question come first; order is otherwise kept. */
-function namedFirst<T>(items: readonly T[], question: string, text: (item: T) => string): { ordered: T[]; named: number } {
-  const words = questionWords(question);
+function namedFirst<T>(items: readonly T[], question: string, text: (item: T) => string, ignore: readonly string[] = []): { ordered: T[]; named: number } {
+  const words = questionWords(question).filter((w) => !ignore.includes(w));
   const matchCount = (item: T) => {
     const haystack = ` ${normalizePhrase(text(item))} `;
     // `normalizePhrase` folds a possessive into its word: "England's" arrives as "englands".
@@ -555,6 +556,273 @@ export function buildFearGreed(data: unknown, input: DatasetBuildInput): string 
   return lines.join('\n');
 }
 
+// ── Government debt ──────────────────────────────────────────────────────────
+
+const ISO3_TO_ISO2 = new Map(Object.entries(ISO2_TO_ISO3 as Record<string, string>).map(([two, three]) => [three, two]));
+
+function usdAmount(n: number): string {
+  const abs = Math.abs(n);
+  if (abs >= 1e12) return `$${(n / 1e12).toFixed(2)} trillion`;
+  if (abs >= 1e9) return `$${(n / 1e9).toFixed(1)} billion`;
+  return `$${int(n / 1e6)} million`;
+}
+
+export function buildGovernmentDebt(data: unknown, input: DatasetBuildInput): string | null {
+  if (!isRow(data) || !Array.isArray(data.entries)) return null;
+  const all = rows(data.entries)
+    .map((e) => ({ e, code: ISO3_TO_ISO2.get(clean(e.iso3, 3).toUpperCase()) ?? '', ratio: num(e.debtToGdp) }))
+    .filter((r): r is { e: Row; code: string; ratio: number } => r.code !== '' && r.ratio !== null)
+    .sort((a, b) => b.ratio - a.ratio);
+  if (all.length === 0) return null;
+  const codes = input.scope ? scopeCodes(input.scope) : null;
+  const listed = codes ? all.filter((r) => codes.has(r.code)) : all;
+  const line = (r: (typeof all)[number]) => {
+    const debt = num(r.e.debtUsd);
+    // `annualGrowth` is the percent change in the ratio itself; zero also stands for "no prior year".
+    const growth = num(r.e.annualGrowth);
+    const prior = growth && growth > -100 ? r.ratio / (1 + growth / 100) : null;
+    return `- ${countryName(r.code)}: ${r.ratio.toFixed(1)}% of GDP${prior !== null ? `, ${growth! > 0 ? 'up' : 'down'} from ${prior.toFixed(1)}% a year earlier` : ''}`
+      + `${debt !== null ? `, about ${usdAmount(debt)}` : ''}`
+      + ` (rank ${all.indexOf(r) + 1} of ${all.length}; ${clean(r.e.source, 50) || 'source not given'})`;
+  };
+  const lines = [
+    `General government gross debt for ${all.length} countries, as a share of GDP, from the IMF World Economic Outlook. The dollar figure is a running estimate from that ratio, not a reported number. ${snapshotLine(input.fetchedAt)}`.trim(),
+  ];
+  if (codes && listed.length === 0) {
+    lines.push(`The dataset has no row for ${scopeLabel(input.scope!)}.`);
+    return lines.join('\n');
+  }
+  return fitRows(lines, listed.map(line), codes ? `countries in ${scopeLabel(input.scope!)}, highest debt ratio first` : 'countries, highest debt ratio first', 12).join('\n');
+}
+
+// ── Country macro indicators ─────────────────────────────────────────────────
+
+interface MacroIndicator { key: string; part: 0 | 1 | 2; label: string; words: readonly string[]; format: (n: number) => string }
+
+const pct = (n: number) => `${n.toFixed(1)}%`;
+const COUNTRY_MACRO_INDICATORS: readonly MacroIndicator[] = [
+  { key: 'inflationPct', part: 0, label: 'inflation, annual average', words: ['inflation', 'prices', 'cpi'], format: pct },
+  { key: 'realGdpGrowthPct', part: 1, label: 'real GDP growth', words: ['growth', 'gdp', 'growing', 'recession', 'economy'], format: pct },
+  { key: 'unemploymentPct', part: 2, label: 'unemployment', words: ['unemployment', 'jobless', 'jobs'], format: pct },
+  { key: 'currentAccountPct', part: 0, label: 'current account, share of GDP', words: ['current account'], format: pct },
+  { key: 'gdpPerCapitaUsd', part: 1, label: 'GDP per person', words: ['per capita', 'per person'], format: (n) => `$${int(n)}` },
+];
+
+/** The year one indicator's figure is for: its own period when the payload gives one, else the row's. */
+function macroYear(entry: Row, key: string): number | null {
+  return (isRow(entry.periods) ? num(entry.periods[key]) : null) ?? num(entry.year);
+}
+
+function countryMacroLine(code: string, parts: readonly Row[]): string | null {
+  const read = COUNTRY_MACRO_INDICATORS.flatMap((ind) => {
+    const entry = isRow(parts[ind.part]![code]) ? parts[ind.part]![code] as Row : {};
+    const value = num(entry[ind.key]);
+    return value === null ? [] : [{ text: `${ind.label} ${ind.format(value)}`, year: macroYear(entry, ind.key) }];
+  });
+  if (read.length === 0) return null;
+  const macroEntry = isRow(parts[0]![code]) ? parts[0]![code] as Row : null;
+  const endOfPeriod = macroEntry ? num(macroEntry.cpiEopPct) : null;
+  if (endOfPeriod !== null) read.push({ text: `inflation at year end ${pct(endOfPeriod)}`, year: macroYear(macroEntry!, 'cpiEopPct') });
+  const years = new Set(read.map((v) => v.year));
+  // One year for the whole row goes beside the country; mixed years go beside each figure.
+  const shared = years.size === 1 ? read[0]!.year : null;
+  const values = read.map((v) => (years.size === 1 ? v.text : `${v.text} (${v.year ?? 'year not given'})`));
+  return `- ${countryName(code)}${years.size === 1 ? ` (${shared ?? 'year not given'})` : ''}: ${values.join('; ')}`;
+}
+
+/** `macro`, `growth` and `labor` are the three IMF payloads; any may be missing. */
+export function buildCountryMacro(macro: unknown, growth: unknown, labor: unknown, input: DatasetBuildInput): string | null {
+  const parts = [macro, growth, labor].map((p) => (isRow(p) && isRow(p.countries) ? p.countries : {}));
+  const known = new Set(parts.flatMap((p) => Object.keys(p)));
+  if (known.size === 0) return null;
+  const codes = input.scope ? scopeCodes(input.scope) : null;
+  const lines = [
+    `Annual macro indicators for ${known.size} countries from the IMF World Economic Outlook. Each figure is for the year shown; the current year is an IMF estimate, not a monthly reading. ${snapshotLine(input.fetchedAt)}`.trim(),
+  ];
+  const inScope = codes ? [...codes].filter((code) => known.has(code)) : [];
+  if (codes && inScope.length === 0) {
+    lines.push(`The dataset has no row for ${scopeLabel(input.scope!)}.`);
+    return lines.join('\n');
+  }
+  if (codes && inScope.length <= 6) return [...lines, ...inScope.flatMap((code) => countryMacroLine(code, parts) ?? [])].join('\n');
+  // No country, or a whole region: rank by the indicator the question names.
+  const indicator = COUNTRY_MACRO_INDICATORS.find((ind) => ind.words.some((w) => input.question.includes(` ${w} `))) ?? COUNTRY_MACRO_INDICATORS[0]!;
+  const ranked = (codes ? inScope : [...known])
+    .flatMap((code) => {
+      const entry = parts[indicator.part]![code];
+      const value = isRow(entry) ? num(entry[indicator.key]) : null;
+      return value === null ? [] : [{ code, value, year: isRow(entry) ? macroYear(entry, indicator.key) : null }];
+    })
+    .sort((a, b) => b.value - a.value);
+  lines.push(`Ranked by ${indicator.label}${codes ? ` in ${scopeLabel(input.scope!)}` : ''}, highest first:`);
+  const shown = fitRows(lines, ranked.map((r) => `- ${countryName(r.code)}: ${indicator.format(r.value)} (${r.year ?? 'year not given'})`), 'countries, highest first', 10);
+  const lowest = ranked.slice(-3).reverse();
+  return [...shown, ...(ranked.length > 13 ? [`Lowest: ${lowest.map((r) => `${countryName(r.code)} ${indicator.format(r.value)}`).join(', ')}.`] : [])].join('\n');
+}
+
+// ── Reddit ───────────────────────────────────────────────────────────────────
+
+export function buildRedditPosts(data: unknown, input: DatasetBuildInput): string | null {
+  if (!isRow(data) || !Array.isArray(data.posts)) return null;
+  const posts = rows(data.posts).filter((p) => clean(p.title, 200));
+  if (posts.length === 0) return null;
+  const subreddits = [...new Set(posts.map((p) => clean(p.subreddit, 30)).filter(Boolean))];
+  const byVelocity = [...posts].sort((a, b) => (num(b.velocityScore) ?? 0) - (num(a.velocityScore) ?? 0));
+  const { ordered, named } = namedFirst(byVelocity, input.question, (p) => clean(p.title, 200));
+  const lines = [
+    `The ${posts.length} fastest-rising Reddit posts World Monitor holds, all from ${subreddits.map((s) => `r/${s}`).join(' and ')}. It follows a short list of news subreddits, not all of Reddit. Ranked by a velocity score that favours recent, well-upvoted posts. It is what Reddit users are upvoting, not a measure of what is happening. ${snapshotLine(num(data.fetchedAt) ?? input.fetchedAt)}`.trim(),
+  ];
+  if (named) lines.push(`${named} of the ${posts.length} share a word with the question and lead the list.`);
+  const postLines = ordered.map((p) => `- r/${clean(p.subreddit, 30)}: ${clean(p.title, 150)} (${int(num(p.score) ?? 0)} points, ${int(num(p.numComments) ?? 0)} comments, posted ${utcMinute(num(p.createdAt))})`);
+  return fitRows(lines, postLines, 'posts, fastest-rising first', 10).join('\n');
+}
+
+// ── Tech events ──────────────────────────────────────────────────────────────
+
+/** Words nearly every event title or question about events carries, so they single nothing out. */
+const TECH_EVENT_GENERIC_WORDS = [
+  'tech', 'technology', 'event', 'events', 'conference', 'conferences', 'summit', 'summits', 'meetup', 'meetups', 'coming', 'upcoming',
+  'next', 'month', 'week', 'year', 'major', 'big', 'biggest', 'industry', 'calendar', 'happening', 'scheduled', 'free', 'online', 'dev', 'developer',
+];
+
+export function buildTechEvents(data: unknown, input: DatasetBuildInput): string | null {
+  if (!isRow(data) || !Array.isArray(data.events)) return null;
+  const today = utcDay(input.nowMs);
+  const events = rows(data.events).filter((e) => typeof e.startDate === 'string' && clean(e.title, 120));
+  const upcoming = events
+    .filter((e) => String(e.endDate ?? e.startDate) >= today)
+    .sort((a, b) => String(a.startDate).localeCompare(String(b.startDate)));
+  if (events.length === 0) return null;
+  // Techmeme lists the industry's major conferences and earnings; dev.events adds local meetups.
+  const major = upcoming.filter((e) => clean(e.source, 20) === 'techmeme');
+  const { ordered, named } = namedFirst([...major, ...upcoming.filter((e) => !major.includes(e))], input.question, (e) => `${clean(e.title, 120)} ${clean(e.location, 60)}`, TECH_EVENT_GENERIC_WORDS);
+  const lines = [
+    `Technology conferences and earnings dates: ${upcoming.length} upcoming or under way as of ${today}, ${major.length} of them from Techmeme's calendar of major events and the rest developer meetups. ${snapshotLine(input.fetchedAt)}`.trim(),
+  ];
+  if (upcoming.length === 0) {
+    lines.push('None of the listed events is still to come.');
+    return lines.join('\n');
+  }
+  const eventLines = ordered.map((e) => {
+    const start = clean(e.startDate, 10);
+    const end = clean(e.endDate, 10);
+    return `- ${clean(e.title, 90)} (${clean(e.type, 20) || 'event'}): ${start}${end && end !== start ? ` to ${end}` : ''}${clean(e.location, 50) ? `, ${clean(e.location, 50)}` : ''}`;
+  });
+  return fitRows(lines, eventLines, named ? 'events, those the question names first' : 'events, major ones first, then by date', 14).join('\n');
+}
+
+// ── Cross-border arrivals ────────────────────────────────────────────────────
+
+const FLOW_KIND: Record<string, string> = { outflow: 'people who have left', return: 'people who have returned', arrival: 'arrivals', death: 'dead or missing' };
+
+function flowLines(flow: Row, hosts: number): string[] {
+  const total = num(flow.total);
+  const stock = clean(flow.measure, 12) === 'stock';
+  const countries = rows(flow.countries).sort((a, b) => (num(b.individuals) ?? 0) - (num(a.individuals) ?? 0));
+  const head = `  ${clean(flow.label, 70) || FLOW_KIND[clean(flow.kind, 12)] || 'Flow'}: ${total !== null ? int(total) : 'total not given'}`
+    + ` ${stock ? 'in total, a count of people now registered, not a daily or monthly flow' : `(${clean(flow.measure, 12) || 'period not given'} count)`}, as of ${clean(flow.asOf, 10) || 'date not given'}.`;
+  const hostText = countries.slice(0, hosts).map((c) => {
+    const change = isRow(c.change) ? c.change : null;
+    const delta = change ? num(change.delta) : null;
+    return `${clean(c.country, 30)} ${int(num(c.individuals) ?? 0)} (${clean(c.date, 10)}${delta !== null ? `, ${delta >= 0 ? '+' : ''}${int(delta)} since ${clean(change!.since, 10)}` : ''})`;
+  }).join('; ');
+  return hostText ? [head, `  By country: ${hostText}${countries.length > hosts ? `; and ${countries.length - hosts} more` : ''}.`] : [head];
+}
+
+export function buildCrossBorderArrivals(data: unknown, input: DatasetBuildInput): string | null {
+  if (!isRow(data) || !Array.isArray(data.situations)) return null;
+  const all = rows(data.situations);
+  if (all.length === 0) return null;
+  const codes = input.scope ? scopeCodes(input.scope) : null;
+  const touches = (s: Row) => codes !== null
+    && (codes.has(iso2(s.origin)) || rows(s.flows).some((f) => rows(f.countries).some((c) => codes.has(iso2(c.iso2)))));
+  const matched = codes ? all.filter(touches) : [];
+  const lines = [
+    `Cross-border displacement in ${all.length} situations the UN refugee agency (UNHCR) reports on its Operational Data Portal: people who have crossed a border, by the country now hosting them. ${snapshotLine(input.fetchedAt)}`.trim(),
+  ];
+  const summary = (s: Row) => {
+    const flow = rows(s.flows)[0];
+    return `${clean(s.name, 60)}${flow && num(flow.total) !== null ? ` ${int(num(flow.total)!)}` : ''}${s.accelerating === true ? ' (accelerating)' : ''}`;
+  };
+  if (codes && matched.length === 0) {
+    lines.push(`No tracked situation involves ${scopeLabel(input.scope!)}. Tracked: ${all.map((s) => clean(s.name, 60)).join('; ')}.`);
+    return lines.join('\n');
+  }
+  if (!codes) {
+    lines.push(`Situations, with the people counted in each one's main flow: ${all.map(summary).join('; ')}.`);
+    return lines.join('\n');
+  }
+  // The situation that starts in a named country leads; one that only hosts it follows.
+  const ordered = [...matched].sort((a, b) => Number(codes.has(iso2(b.origin))) - Number(codes.has(iso2(a.origin))));
+  const blocks = ordered.map((s) => [
+    `- ${clean(s.name, 60)}${s.accelerating === true ? ' (accelerating)' : ''}:`,
+    ...rows(s.flows).slice(0, 2).flatMap((flow) => flowLines(flow, 4)),
+  ].join('\n'));
+  return fitRows(lines, blocks, `situations involving ${scopeLabel(input.scope!)}`, 3).join('\n');
+}
+
+// ── Radiation ────────────────────────────────────────────────────────────────
+
+export function buildRadiation(data: unknown, input: DatasetBuildInput): string | null {
+  if (!isRow(data) || !Array.isArray(data.observations)) return null;
+  const all = rows(data.observations).filter((o) => num(o.value) !== null);
+  if (all.length === 0) return null;
+  const severity = (o: Row) => enumWord(o.severity, 'RADIATION_SEVERITY_');
+  const flagged = all.filter((o) => severity(o) !== 'normal');
+  const scopeNames = input.scope ? new Set([...scopeCodes(input.scope)].map((code) => countryName(code))) : null;
+  const inScope = scopeNames ? all.filter((o) => scopeNames.has(clean(o.country, 40))) : [];
+  const lines = [
+    `Ambient radiation dose rate at ${all.length} monitoring sites (US EPA RadNet and Safecast), each against that site's own baseline. This is a short list of sites, not coverage of every country or of any nuclear plant. ${snapshotLine(num(data.fetchedAt) ?? input.fetchedAt)}`.trim(),
+    flagged.length
+      ? `${flagged.length} of ${all.length} sites read above their baseline: ${flagged.map((o) => `${clean(o.locationName, 40)} (${severity(o)})`).join(', ')}. The rest are normal.`
+      : `All ${all.length} sites read normal against their baseline.`,
+    `Sites by country: ${tally(countBy(all, (o) => clean(o.country, 40) || 'country not given'), 8)}.`,
+  ];
+  if (scopeNames && inScope.length === 0) {
+    lines.push(`No monitored site is in ${scopeLabel(input.scope!)}, so the dataset says nothing about radiation there. Sites: ${[...new Set(all.map((o) => `${clean(o.locationName, 40)}, ${clean(o.country, 40)}`))].join('; ')}.`);
+    return lines.join('\n');
+  }
+  const siteLines = (scopeNames ? inScope : [...flagged, ...all.filter((o) => !flagged.includes(o))]).map((o) => {
+    const baseline = num(o.baselineValue);
+    const z = o.zScoreAvailable === true ? num(o.zScore) : null;
+    return `- ${clean(o.locationName, 40)}, ${clean(o.country, 40)}: ${num(o.value)} ${clean(o.unit, 10)}${baseline !== null ? `, baseline ${baseline}` : ''}`
+      + `, ${severity(o) || 'unrated'}${z !== null ? ` (z ${signed(z, 2)})` : ''}, ${enumWord(o.freshness, 'RADIATION_FRESHNESS_') || 'age unknown'} reading of ${utcMinute(num(o.observedAt))}, ${enumWord(o.confidence, 'RADIATION_CONFIDENCE_') || 'unrated'} confidence`;
+  });
+  return fitRows(lines, siteLines, 'sites', 12).join('\n');
+}
+
+// ── Temporal anomalies ───────────────────────────────────────────────────────
+
+const TEMPORAL_TYPE_NAMES: Record<string, string> = {
+  news: 'news volume', satellite_fires: 'satellite fire detections', military_flights: 'military flights', vessels: 'vessel counts', ais_gaps: 'vessel tracking gaps',
+};
+
+export function buildTemporalAnomalies(data: unknown, input: DatasetBuildInput): string | null {
+  if (!isRow(data) || !Array.isArray(data.anomalies)) return null;
+  const anomalies = rows(data.anomalies).sort((a, b) => Math.abs(num(b.zScore) ?? 0) - Math.abs(num(a.zScore) ?? 0));
+  const tracked = (Array.isArray(data.trackedTypes) ? data.trackedTypes : []).map((t) => TEMPORAL_TYPE_NAMES[String(t)] ?? clean(t, 30).replace(/_/g, ' ')).filter(Boolean);
+  const computed = clean(data.computedAt, 16).replace('T', ' ');
+  const lines = [
+    `Worldwide activity counts compared with the usual level for the same weekday and month, for: ${tracked.join(', ') || 'the tracked activity types'}. One count per type for the whole world, not per country. Computed ${computed ? `${computed} UTC` : utcMinute(input.fetchedAt)}.`,
+  ];
+  if (anomalies.length === 0) {
+    lines.push('No count is far enough from its usual level to be flagged right now. That covers only the activity types listed, not everything in World Monitor.');
+    return lines.join('\n');
+  }
+  lines.push(`${anomalies.length} flagged:`);
+  const anomalyLines = anomalies.map((a) => {
+    const type = clean(a.type, 30);
+    const region = clean(a.region, 40);
+    const usual = num(a.expectedCount) ?? 0;
+    const multiplier = num(a.multiplier);
+    // The producer stores the distance from usual without its sign; the two counts carry the direction.
+    const distance = num(a.zScore);
+    return `- ${TEMPORAL_TYPE_NAMES[type] ?? type.replace(/_/g, ' ')}${region && region !== 'global' ? `, ${region}` : ''}: ${int(num(a.currentCount) ?? 0)} against a usual ${int(usual)}`
+      + `${multiplier !== null && usual > 0 ? `, ${Number(multiplier.toFixed(2))} times usual` : ''}${distance !== null ? `, ${Math.abs(distance).toFixed(1)} standard deviations from usual` : ''}, ${clean(a.severity, 20) || 'unrated'} severity`;
+  });
+  return fitRows(lines, anomalyLines, 'flagged counts, furthest from usual first', 10).join('\n');
+}
+
 // ── Blocks only the router loads ─────────────────────────────────────────────
 
 const WEATHER_ALERTS: DatasetBlockDefinition = {
@@ -646,6 +914,77 @@ const FEAR_GREED: DatasetBlockDefinition = {
   layers: [],
   keys: () => ['market:fear-greed:v1'],
   build: ([data], input) => buildFearGreed(data, input),
+};
+
+const GOVERNMENT_DEBT: DatasetBlockDefinition = {
+  id: 'governmentDebt',
+  label: 'GovernmentDebt',
+  title: 'Government Debt',
+  panels: ['national-debt'],
+  layers: [],
+  keys: () => ['economic:national-debt:v1'],
+  build: ([data], input) => buildGovernmentDebt(data, input),
+};
+
+const COUNTRY_MACRO: DatasetBlockDefinition = {
+  id: 'countryMacro',
+  label: 'CountryMacro',
+  title: 'Country Macro Indicators',
+  panels: [],
+  layers: [],
+  keys: () => ['economic:imf:macro:v2', 'economic:imf:growth:v1', 'economic:imf:labor:v1'],
+  parts: ['inflation and current account', 'GDP growth', 'unemployment'],
+  build: ([macro, growth, labor], input) => buildCountryMacro(macro, growth, labor, input),
+};
+
+const REDDIT_POSTS: DatasetBlockDefinition = {
+  id: 'redditPosts',
+  label: 'Reddit',
+  title: 'Reddit Top Posts',
+  panels: ['social-velocity'],
+  layers: [],
+  keys: () => ['intelligence:social:reddit:v1'],
+  build: ([data], input) => buildRedditPosts(data, input),
+};
+
+const TECH_EVENTS: DatasetBlockDefinition = {
+  id: 'techEvents',
+  label: 'TechEvents',
+  title: 'Tech Events',
+  panels: ['events'],
+  layers: ['techEvents'],
+  keys: () => ['research:tech-events-bootstrap:v1'],
+  build: ([data], input) => buildTechEvents(data, input),
+};
+
+const CROSS_BORDER_ARRIVALS: DatasetBlockDefinition = {
+  id: 'crossBorderArrivals',
+  label: 'BorderCrossings',
+  title: 'Cross-Border Displacement',
+  panels: ['displacement'],
+  layers: ['displacement'],
+  keys: () => ['displacement:cross-border:v1'],
+  build: ([data], input) => buildCrossBorderArrivals(data, input),
+};
+
+const RADIATION: DatasetBlockDefinition = {
+  id: 'radiation',
+  label: 'Radiation',
+  title: 'Radiation Readings',
+  panels: ['radiation-watch'],
+  layers: ['radiationWatch'],
+  keys: () => ['radiation:observations:v1'],
+  build: ([data], input) => buildRadiation(data, input),
+};
+
+const TEMPORAL_ANOMALIES: DatasetBlockDefinition = {
+  id: 'temporalAnomalies',
+  label: 'Anomalies',
+  title: 'Activity Anomalies',
+  panels: [],
+  layers: [],
+  keys: () => ['temporal:anomalies:v1'],
+  build: ([data], input) => buildTemporalAnomalies(data, input),
 };
 
 // ── The tool table ───────────────────────────────────────────────────────────
@@ -757,6 +1096,41 @@ export const ANALYST_DATA_TOOLS: readonly AnalystDataTool[] = [
     tool: 'get_market_data',
     catalog: 'The Fear & Greed index and the market sentiment readings behind it: VIX, market breadth, credit spreads, the AAII investor survey. No stock, index, commodity, currency or crypto prices',
     datasets: { fear_greed: FEAR_GREED },
+  },
+  {
+    tool: 'get_price_and_debt_indicators',
+    catalog: 'Government debt by country: debt as a share of GDP, the debt total, and which countries are most indebted',
+    datasets: { government_debt: GOVERNMENT_DEBT },
+  },
+  {
+    tool: 'get_country_macro',
+    catalog: 'Annual macro indicators for any country from the IMF: inflation, real GDP growth, unemployment, current account, GDP per person. Use it for every country except United States monthly series',
+    datasets: { indicators: COUNTRY_MACRO },
+  },
+  {
+    tool: 'get_cross_border_arrivals',
+    catalog: 'People crossing borders in refugee situations (Sudan, South Sudan, DR Congo, Myanmar, Syria, Afghanistan, Sahel, Mediterranean routes): how many have arrived in each host country and recent changes',
+    datasets: { situations: CROSS_BORDER_ARRIVALS },
+  },
+  {
+    tool: 'get_social_velocity',
+    catalog: 'What is trending on Reddit: the top rising posts on r/worldnews and r/geopolitics',
+    datasets: { reddit: REDDIT_POSTS },
+  },
+  {
+    tool: 'get_research_signals',
+    catalog: 'Upcoming technology conferences and company earnings dates',
+    datasets: { tech_events: TECH_EVENTS },
+  },
+  {
+    tool: 'get_radiation_data',
+    catalog: 'Radiation dose-rate readings at monitoring sites, against each site\'s baseline',
+    datasets: { readings: RADIATION },
+  },
+  {
+    tool: 'get_temporal_anomalies',
+    catalog: 'Whether worldwide activity is unusual against its normal baseline right now: news volume, military flights, vessel counts, vessel tracking gaps, fire detections',
+    datasets: { anomalies: TEMPORAL_ANOMALIES },
   },
 ];
 
