@@ -380,6 +380,16 @@ export function buildCycloneBulletins(data: unknown, input: DatasetBuildInput): 
     const shown = list.slice(0, max).map(line).filter((row) => fits(row, reserve));
     return shown.length > 0 && shown.length < list.length && fits(closing(shown.length)) ? [...shown, closing(shown.length)] : shown;
   };
+  /** One line of sea states: as many areas as fit, and how many of them that is when some are left out. */
+  const seaStateLine = (label: string, list: readonly Row[], group: string): string[] => {
+    const states = list.map((b) => `${clean(b.area, 40)} ${seaState(b) || 'not given'}`);
+    for (let shown = states.length; shown > 0; shown -= 1) {
+      const line = `${label}: ${states.slice(0, shown).join('; ')}.`
+        + (shown < states.length ? ` Sea state is listed for ${shown} of the ${states.length} ${group}.` : '');
+      if (fits(line)) return [line];
+    }
+    return [];
+  };
 
   for (const s of seas.filter((part) => part.detailed)) {
     if (s.warned.length) {
@@ -392,8 +402,7 @@ export function buildCycloneBulletins(data: unknown, input: DatasetBuildInput): 
         s.header = s.status;
       }
     } else if (s.named) {
-      const byArea = `Sea state by area: ${s.areas.map((b) => `${clean(b.area, 40)} ${seaState(b) || 'not given'}`).join('; ')}.`;
-      if (fits(byArea)) s.summary.push(byArea);
+      s.summary.push(...seaStateLine('Sea state by area', s.areas, 'areas'));
     } else {
       const spread = countBy(s.areas, seaState);
       const line = `Sea state across its ${s.areas.length} areas: ${tally(spread, 4)}.`;
@@ -408,6 +417,9 @@ export function buildCycloneBulletins(data: unknown, input: DatasetBuildInput): 
         (b) => `- ${clean(b.area, 40)}: wind ${imdText(b.wind, 60) || 'not given'}; sea ${seaState(b) || 'not given'}`,
         (shown) => `Wind and sea state are listed for ${shown} of the ${s.warned.length} areas under warning.`,
       );
+      // The asked sea's other areas: no warning there, and still a sea state a ship reads.
+      const unwarned = s.areas.filter((b) => !s.warned.includes(b));
+      if (s.named && unwarned.length) s.rows.push(...seaStateLine('Sea state in the areas not under warning', unwarned, 'areas not under warning'));
     } else if (s.named) {
       s.rows = takeRows(
         s.areas.filter((b) => imdText(b.wind, 200)),
@@ -442,9 +454,15 @@ function freightReading(idx: Row): FreightReading {
   const value = num(idx.currentValue) ?? (latest ? num(latest.value) : null);
   if (value === null) return { name, line: `- ${name}: no current reading`, monthPct: null };
   const parts = [`${int(value)}${latest ? ` on ${clean(latest.date, 10)}` : ''}`];
-  // A first seed holds one history point; the payload's own prior reading then stands in, undated unless the payload dates it.
+  // A first seed holds one history point, and the payload's own prior reading then stands in. A Shanghai exchange row
+  // carries `priorPeriodValue`, null unless the exchange published a dated comparison. `previousValue` is a display
+  // field the seeder fills with the current level when the source gave no prior, so an equal value is not a reading.
+  const shown = num(idx.previousValue);
+  const payloadPrior = 'priorPeriodValue' in idx
+    ? { value: num(idx.priorPeriodValue), date: clean(idx.priorPeriodDate, 10) }
+    : { value: shown === value ? null : shown, date: '' };
   const before = prior && num(prior.value) ? { value: num(prior.value)!, date: clean(prior.date, 10) }
-    : num(idx.previousValue) ? { value: num(idx.previousValue)!, date: clean(idx.priorPeriodDate, 10) } : null;
+    : payloadPrior.value ? { value: payloadPrior.value, date: payloadPrior.date } : null;
   if (before) {
     parts.push(`${signed((value - before.value) / Math.abs(before.value) * 100)}% from ${int(before.value)}${before.date ? ` on ${before.date}` : ', the reading before it'}`);
   }
@@ -612,11 +630,15 @@ export function buildCapitalFlows(data: unknown, input: DatasetBuildInput): stri
   const codes = input.scope ? scopeCodes(input.scope) : null;
   const pool = codes ? all.filter((r) => codes.has(r.code)) : all;
   const where = codes ? ` in ${scopeLabel(input.scope!)}` : '';
-  // A named country the dataset holds only foreign holdings for: it has no flows, and it is not absent.
-  const holdingsOnly = codes ? Object.entries(data.countries).flatMap(([code, entry]) => {
+  // A country in scope the dataset holds only foreign holdings for: it has no flows, and it is not absent.
+  const holdingsRows = codes ? Object.entries(data.countries).flatMap(([code, entry]) => {
     const holdings = isRow(entry) && !isRow(entry.bop) && codes.has(iso2(code)) ? holdingsLine(entry) : '';
-    return holdings ? [`- ${countryName(iso2(code))}: no balance-of-payments flows in this dataset. ${holdings}`] : [];
-  }).slice(0, 4) : [];
+    return holdings ? [{ code: iso2(code), line: `- ${countryName(iso2(code))}: no balance-of-payments flows in this dataset. ${holdings}` }] : [];
+  }) : [];
+  // The countries the question names come before a named region's members, and only they sit beside a region's flows.
+  const namedCodes = new Set(input.scope?.countries.map((c) => c.code));
+  const namedHoldings = holdingsRows.filter((row) => namedCodes.has(row.code)).slice(0, 4).map((row) => row.line);
+  const holdingsOnly = [...namedHoldings, ...holdingsRows.filter((row) => !namedCodes.has(row.code)).map((row) => row.line)].slice(0, 4);
 
   const lines = [
     `Gross cross-border capital flows, excluding central-bank reserves, from IMF balance-of-payments data for ${all.length} countries. Latest quarter with wide coverage: ${clean(latest.bopQuarter, 10) || 'not given'}. Inflows are foreign money entering; a negative figure means foreigners took money out. Outflows are residents sending money abroad. ${snapshotLine(input.fetchedAt)}`.trim(),
@@ -633,23 +655,32 @@ export function buildCapitalFlows(data: unknown, input: DatasetBuildInput): stri
   const stops = pool.filter((r) => r.inflowState === 'stop').sort((a, b) => (a.inflowZ ?? 0) - (b.inflowZ ?? 0));
   const flights = pool.filter((r) => r.outflowState === 'flight').sort((a, b) => (b.outflowZ ?? 0) - (a.outflowZ ?? 0));
   const surges = pool.filter((r) => r.inflowState === 'surge').sort((a, b) => (b.inflowZ ?? 0) - (a.inflowZ ?? 0));
+  const retrenchments = pool.filter((r) => r.outflowState === 'retrenchment').sort((a, b) => (a.outflowZ ?? 0) - (b.outflowZ ?? 0));
   const yearly = pool.filter((r) => r.yearly);
   const negative = (list: FlowRow[], cap: number) => list.filter((r) => (r.inflows ?? 0) <= -0.05).sort((a, b) => a.inflows! - b.inflows!)
     .slice(0, cap).map((r) => `${countryName(r.code)} ${usdBn(r.inflows)}`).join(', ');
-  lines.push(
+  const lists = (cap: number) => [
     yearly.length
       ? `Of ${pool.length} countries${where}, ${pool.length - yearly.length} report quarterly and are checked for an episode. ${yearly.length} ${yearly.length === 1 ? 'reports yearly and is' : 'report yearly and are'} not.`
       : `Of ${pool.length} countries${where}:`,
-    `Inflow stop (foreign capital pulling back): ${named(stops, (r) => r.inflowZ, 8)}.`,
-    `Outflow flight (residents moving money out): ${named(flights, (r) => r.outflowZ, 8)}.`,
-    `Inflow surge: ${named(surges, (r) => r.inflowZ, 8)}.`,
-    `Foreign inflows negative over the four quarters: ${negative(pool.filter((r) => !r.yearly), 6) || 'none'}.`,
-    ...(negative(yearly, 4) ? [`Foreign inflows negative over the latest year, yearly reporters: ${negative(yearly, 4)}.`] : []),
-  );
+    `Inflow stop (foreign capital pulling back): ${named(stops, (r) => r.inflowZ, cap)}.`,
+    `Outflow flight (residents moving money out): ${named(flights, (r) => r.outflowZ, cap)}.`,
+    `Inflow surge: ${named(surges, (r) => r.inflowZ, cap)}.`,
+    `Outflow retrenchment (residents bringing money home): ${named(retrenchments, (r) => r.outflowZ, cap)}.`,
+    `Foreign inflows negative over the four quarters: ${negative(pool.filter((r) => !r.yearly), Math.min(6, cap)) || 'none'}.`,
+    ...(negative(yearly, 4) ? [`Foreign inflows negative over the latest year, yearly reporters: ${negative(yearly, Math.min(4, cap))}.`] : []),
+    ...namedHoldings,
+  ];
+  const closing = `countries${where} in detail. The lists above, not these rows, count every country in an episode`;
+  // Each list names eight countries and counts the rest. With every list full they name fewer, so the closing line stays inside the cap.
+  let cap = 8;
+  const overCap = () => [...lines, ...lists(cap), ...shownOf(0, pool.length, closing)].join('\n').length > MAX_DATASET_BLOCK_CHARS;
+  while (cap > 1 && overCap()) cap -= 1;
+  lines.push(...lists(cap));
   // The rows behind the lists: the countries in a stop or a flight, then the largest by inflows.
   const flagged = [...stops, ...flights.filter((r) => !stops.includes(r))];
   const rest = pool.filter((r) => !flagged.includes(r)).sort((a, b) => Math.abs(b.inflows ?? 0) - Math.abs(a.inflows ?? 0));
-  return fitRows(lines, [...flagged, ...rest].map(flowLine), `countries${where} in detail. The lists above, not these rows, name every flagged country`, 5).join('\n');
+  return fitRows(lines, [...flagged, ...rest].map(flowLine), closing, 5).join('\n');
 }
 
 // ── Central-bank policy rates ────────────────────────────────────────────────
@@ -1354,7 +1385,8 @@ export function parseDataToolPicks(reply: unknown): DataToolPick[] | null {
     }
   }
   if (!isRow(parsed) || !Array.isArray(parsed.tools)) return null;
-  const picks = new Map<string, Set<string>>();
+  // A tool maps to the datasets named for it, or to null for all of them.
+  const picks = new Map<string, Set<string> | null>();
   for (const item of parsed.tools) {
     const tool = isRow(item) && typeof item.name === 'string' ? TOOL_BY_NAME.get(item.name.trim()) : undefined;
     if (!tool) continue;
@@ -1362,11 +1394,17 @@ export function parseDataToolPicks(reply: unknown): DataToolPick[] | null {
     const valid = named.flatMap((name) => (typeof name === 'string' && Object.prototype.hasOwnProperty.call(tool.datasets, name.trim()) ? [name.trim()] : []));
     // Names were given and none is this tool's: load nothing for it, not every dataset it has.
     if (named.length > 0 && valid.length === 0 && Object.keys(tool.datasets).length > 1) continue;
-    const datasets = picks.get(tool.tool) ?? new Set<string>();
+    const earlier = picks.get(tool.tool);
+    // A pick of every dataset stays one when the reply names the tool again with a single dataset.
+    if (valid.length === 0 || earlier === null) {
+      picks.set(tool.tool, null);
+      continue;
+    }
+    const datasets = earlier ?? new Set<string>();
     for (const name of valid) datasets.add(name);
     picks.set(tool.tool, datasets);
   }
-  return [...picks.entries()].slice(0, MAX_DATA_TOOL_PICKS).map(([tool, datasets]) => ({ tool, datasets: [...datasets] }));
+  return [...picks.entries()].slice(0, MAX_DATA_TOOL_PICKS).map(([tool, datasets]) => ({ tool, datasets: datasets ? [...datasets] : [] }));
 }
 
 /** The blocks the picks load, in pick order, each once. */
