@@ -44,6 +44,7 @@ import {
 } from './chat-analyst-datasets';
 import { normalizePhrase } from './chat-analyst-vocabulary';
 import ISO2_TO_ISO3 from '../../../../shared/iso2-to-iso3.js';
+import { countryMentionTerms } from '../../../../shared/country-mention.js';
 
 // ── Shared row helpers ───────────────────────────────────────────────────────
 
@@ -902,10 +903,27 @@ export function buildCrossBorderArrivals(data: unknown, input: DatasetBuildInput
   if (!isRow(data) || !Array.isArray(data.situations)) return null;
   const all = rows(data.situations);
   if (all.length === 0) return null;
-  const codes = input.scope ? scopeCodes(input.scope) : null;
+  // A question often names the people and not the place ("How many Iranians have
+  // crossed?"), and the place resolver leaves a demonym alone. An origin whose
+  // people the question names counts as named. The longest name is read first,
+  // so "South Sudanese" is not also read as "Sudanese".
+  const origins = [...new Set(all.flatMap((s) => [iso2(s.origin), ...rows(s.flows).map((f) => iso2(f.origin))]).filter(Boolean))];
+  const peoples = origins.flatMap((code) => countryMentionTerms(code).demonyms.map((name) => ({ code, phrase: ` ${normalizePhrase(name)} ` })))
+    .sort((a, b) => b.phrase.length - a.phrase.length);
+  const people = new Set<string>();
+  let unread = input.question;
+  for (const { code, phrase } of peoples) {
+    if (!unread.includes(phrase)) continue;
+    people.add(code);
+    unread = unread.split(phrase).join('  ');
+  }
+  const placeCodes = input.scope ? scopeCodes(input.scope) : null;
+  const codes = placeCodes || people.size ? new Set([...(placeCodes ?? []), ...people]) : null;
+  const named = [input.scope ? scopeLabel(input.scope) : '', ...[...people].filter((code) => !placeCodes?.has(code)).map(countryName)].filter(Boolean).join(', ');
   // A regional situation has no origin of its own: each of its flows names where people left.
   const leaves = (f: Row) => codes !== null && codes.has(iso2(f.origin));
   const startsIn = (s: Row) => codes !== null && (codes.has(iso2(s.origin)) || rows(s.flows).some(leaves));
+  const peopleLeave = (s: Row) => people.has(iso2(s.origin)) || rows(s.flows).some((f) => people.has(iso2(f.origin)));
   const touches = (s: Row) => codes !== null
     && (startsIn(s) || rows(s.flows).some((f) => rows(f.countries).some((c) => codes.has(iso2(c.iso2)))));
   const matched = codes ? all.filter(touches) : [];
@@ -917,20 +935,21 @@ export function buildCrossBorderArrivals(data: unknown, input: DatasetBuildInput
     return `${clean(s.name, 60)}${flow && num(flow.total) !== null ? ` ${int(num(flow.total)!)}` : ''}${s.accelerating === true ? ' (accelerating)' : ''}`;
   };
   if (codes && matched.length === 0) {
-    lines.push(`No tracked situation involves ${scopeLabel(input.scope!)}. Tracked: ${all.map((s) => clean(s.name, 60)).join('; ')}.`);
+    lines.push(`No tracked situation involves ${named}. Tracked: ${all.map((s) => clean(s.name, 60)).join('; ')}.`);
     return lines.join('\n');
   }
   if (!codes) {
     lines.push(`Situations, with the people counted in each one's main flow: ${all.map(summary).join('; ')}.`);
     return lines.join('\n');
   }
-  // The situation that starts in a named country leads; one that only hosts it follows.
-  const ordered = [...matched].sort((a, b) => Number(startsIn(b)) - Number(startsIn(a)));
+  // The situation the named people leave leads, then one that starts in a named country; one that only hosts it follows.
+  const rank = (s: Row) => (peopleLeave(s) ? 2 : startsIn(s) ? 1 : 0);
+  const ordered = [...matched].sort((a, b) => rank(b) - rank(a));
   const blocks = ordered.map((s) => [
     `- ${clean(s.name, 60)}${s.accelerating === true ? ' (accelerating)' : ''}:`,
     ...rows(s.flows).sort((a, b) => Number(leaves(b)) - Number(leaves(a))).slice(0, 2).flatMap((flow) => flowLines(flow, 4, codes)),
   ].join('\n'));
-  return fitRows(lines, blocks, `situations involving ${scopeLabel(input.scope!)}`, 3).join('\n');
+  return fitRows(lines, blocks, `situations involving ${named}`, 3).join('\n');
 }
 
 // ── Radiation ────────────────────────────────────────────────────────────────

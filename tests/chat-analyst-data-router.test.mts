@@ -887,6 +887,15 @@ describe('router-only blocks from a production snapshot', () => {
     const iran = buildCrossBorderArrivals(payload('displacement:cross-border:v1'), input('How many people have fled Iran?'))!;
     assert.match(iran, /\n- Middle East situation:\n {2}Iranians crossing into neighbouring countries: 636,400 [^\n]*\n {2}By country: Türkiye 462,000 /);
     assert.ok(iran.indexOf('- Middle East situation:') < iran.indexOf('- Afghanistan situation:'), 'the situation people leave Iran in leads the one Iran only hosts');
+    // A question that names the people, not the place: the place resolver leaves a demonym alone.
+    const iranians = buildCrossBorderArrivals(payload('displacement:cross-border:v1'), input('How many Iranians have crossed into neighbouring countries, and which countries took them?'))!;
+    assert.match(iranians, /\n- Middle East situation:\n {2}Iranians crossing into neighbouring countries: [\d,]+ in total, [^\n]*\n {2}By country: Türkiye [\d,]+ /);
+    assert.doesNotMatch(iranians, /Situations, with the people counted/, 'not the worldwide list');
+    const lebanese = buildCrossBorderArrivals(payload('displacement:cross-border:v1'), input('How many Lebanese have fled to Syria?'))!;
+    assert.match(lebanese, /\n- Middle East situation:\n {2}Lebanese crossing into neighbouring countries: [^\n]*\n {2}By country: Syrian Arab Republic [\d,]+ [^\n]*\n[\s\S]*\n- Syria regional response:/, 'the people named lead the country named');
+    const southSudanese = buildCrossBorderArrivals(payload('displacement:cross-border:v1'), input('Where have South Sudanese refugees gone?'))!;
+    assert.match(southSudanese.split('\n')[1]!, /^- South Sudan/);
+    assert.doesNotMatch(buildCrossBorderArrivals(payload('displacement:cross-border:v1'), input('Where are refugee flows largest?'))!, /\n- /, 'no people named, no place named: the worldwide list');
     const lebanon = buildCrossBorderArrivals(payload('displacement:cross-border:v1'), input('How many people have left Lebanon?'))!;
     assert.match(lebanon, /\n- Middle East situation:\n {2}Lebanese crossing into neighbouring countries: 379,500 /);
 
