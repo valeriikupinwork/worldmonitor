@@ -754,7 +754,10 @@ describe('router-only blocks from a production snapshot', () => {
 
   it('government debt: the ratio with the prior year beside it, the named countries only', () => {
     const top = buildGovernmentDebt(payload('economic:national-debt:v1'), input('Which countries have the highest government debt to GDP?'))!;
-    assert.match(top, /^General government gross debt for 24 countries, as a share of GDP, from the IMF World Economic Outlook\. The dollar figure is a running estimate from that ratio, not a reported number\. Snapshot /);
+    assert.match(top, /^General government gross debt for 24 countries, as a share of GDP, from the IMF World Economic Outlook\. The dollar figure is a running estimate from that ratio, not a reported number, except for the United States, where it runs from the Treasury's reported total\. Snapshot /);
+    const noTreasury = payload('economic:national-debt:v1');
+    for (const e of noTreasury.entries) e.source = 'IMF WEO 2026';
+    assert.match(buildGovernmentDebt(noTreasury, input('Which countries have the highest government debt to GDP?'))!, /The dollar figure is a running estimate from that ratio, not a reported number\. Snapshot /);
     assert.match(top, /\n- Sudan: 334\.4% of GDP, up from 204\.4% a year earlier, about \$103\.2 billion \(rank 1 of 24; IMF WEO 2026\)\n- Japan: 199\.4% of GDP, down from 204\.8% a year earlier, about \$8\.66 trillion \(rank 2 of 24; IMF WEO 2026\)\n/);
     assert.match(top, /\nShows 12 of 24 countries, highest debt ratio first\.$/);
 
@@ -778,6 +781,11 @@ describe('router-only blocks from a production snapshot', () => {
     const ranked = buildCountryMacro(macro, growth, labor, input('Which countries have the highest unemployment?'))!;
     assert.match(ranked, /\nRanked by unemployment, highest first:\n- Sudan: 59\.5% \(2026\)\n- South Africa: 33\.1% \(2026\)\n- Jordan: 21\.3% \(2025\)\n/);
     assert.match(ranked, /\nShows 10 of 19 countries, highest first\.\nLowest: Thailand 1\.0%, Japan 2\.5%, Germany 4\.0%\.$/);
+
+    // "GDP" alone means growth; a longer phrase that names another indicator wins over it.
+    assert.match(buildCountryMacro(macro, growth, labor, input('Which countries have the highest GDP per capita?'))!, /\nRanked by GDP per person, highest first:\n- [^\n]+: \$[\d,]+ \(\d{4}\)\n/);
+    assert.match(buildCountryMacro(macro, growth, labor, input('Who has the largest current account surplus as a percentage of GDP?'))!, /\nRanked by current account, share of GDP, highest first:\n/);
+    assert.match(buildCountryMacro(macro, growth, labor, input('Which countries have the fastest GDP growth?'))!, /\nRanked by real GDP growth, highest first:\n/);
 
     // Figures for different years carry their own year instead of sharing the row's.
     labor.countries.TR.periods.unemploymentPct = 2025;
@@ -813,11 +821,32 @@ describe('router-only blocks from a production snapshot', () => {
   it('cross-border arrivals: the named situation with its host countries, and a place no situation covers', () => {
     const sudan = buildCrossBorderArrivals(payload('displacement:cross-border:v1'), input('How many refugees have fled Sudan into Chad?'))!;
     assert.match(sudan, /^Cross-border displacement in 16 situations the UN refugee agency \(UNHCR\) reports on its Operational Data Portal: people who have crossed a border, by the country now hosting them\./);
-    assert.match(sudan, /\n- Sudan crisis:\n {2}Refugees from Sudan: 3,734,240 in total, a count of people now registered, not a daily or monthly flow, as of 2026-11-30\.\n {2}By country: Egypt 1,500,000 \(2025-01-31\); Chad 993,962 \(2026-11-30, \+4,135 since 2026-11-16\); /);
+    assert.match(sudan, /\n- Sudan crisis:\n {2}Refugees from Sudan: 3,734,240 in total, a count of people now registered, not a daily or monthly flow, as of 2026-11-30\.\n {2}By country: Chad 993,962 \(2026-11-30, \+4,135 since 2026-11-16\); Egypt 1,500,000 \(2025-01-31\); /);
     assert.match(sudan, /\nShows \d+ of \d+ situations involving Sudan, Chad\.$/);
 
     const none = buildCrossBorderArrivals(payload('displacement:cross-border:v1'), input('How many people are crossing from Venezuela into Colombia?'))!;
     assert.match(none, /\nNo tracked situation involves Venezuela, Colombia\. Tracked: Sudan crisis; South Sudan; /);
+
+    // A host the question names is listed even when it is not among the four largest.
+    const uganda = buildCrossBorderArrivals(payload('displacement:cross-border:v1'), input('How many refugees from Sudan are in Uganda?'))!;
+    assert.match(uganda, /\n- Sudan crisis:\n {2}Refugees from Sudan: 3,734,240 [^\n]*\n {2}By country: Uganda 93,724 \([^)]*\); Egypt 1,500,000 \([^)]*\); Chad 993,962 \([^)]*\); Libya 570,481 \([^)]*\); and 2 more\.\n/);
+
+    // A situation with no origin of its own is found through the origin of each of its flows.
+    const iran = buildCrossBorderArrivals(payload('displacement:cross-border:v1'), input('How many people have fled Iran?'))!;
+    assert.match(iran, /\n- Middle East situation:\n {2}Iranians crossing into neighbouring countries: 636,400 [^\n]*\n {2}By country: Türkiye 462,000 /);
+    assert.ok(iran.indexOf('- Middle East situation:') < iran.indexOf('- Afghanistan situation:'), 'the situation people leave Iran in leads the one Iran only hosts');
+    const lebanon = buildCrossBorderArrivals(payload('displacement:cross-border:v1'), input('How many people have left Lebanon?'))!;
+    assert.match(lebanon, /\n- Middle East situation:\n {2}Lebanese crossing into neighbouring countries: 379,500 /);
+
+    // The seeder sums a monthly flow from 1 January: the total is a year-to-date count.
+    const monthly = payload('displacement:cross-border:v1');
+    const route = monthly.situations.find((s: { name: string }) => s.name.startsWith('Mediterranean')).flows[0];
+    route.months = [{ month: '2026-12', individuals: 0 }, { month: '2026-11', individuals: 27247 }, { month: '2026-10', individuals: 19588 }];
+    const spain = buildCrossBorderArrivals(monthly, input('How many migrants have reached Spain by sea?'))!;
+    assert.match(spain, /\n {2}Sea and land arrivals: 125,259 since 1 January 2026, a year-to-date count, not one month's; 27,247 in 2026-11, the latest full month; as of 2026-11-30\.\n {2}By country, year to date: Spain 49,410 /);
+    assert.doesNotMatch(spain, /monthly count/);
+    route.months = null;
+    assert.match(buildCrossBorderArrivals(monthly, input('How many migrants have reached Spain by sea?'))!, /\n {2}Sea and land arrivals: 125,259 since 1 January 2026, a year-to-date count, not one month's; as of 2026-11-30\.\n/);
 
     const world = buildCrossBorderArrivals(payload('displacement:cross-border:v1'), input('Where are refugee flows largest?'))!;
     assert.match(world, /\nSituations, with the people counted in each one's main flow: Sudan crisis 3,734,240; South Sudan 2,502,221; .*Sahel crisis 3,260,863 \(accelerating\); /);
@@ -843,7 +872,7 @@ describe('router-only blocks from a production snapshot', () => {
     const quiet = buildTemporalAnomalies(payload('temporal:anomalies:v1'), input('Is anything unusual happening today?'))!;
     assert.equal(quiet, [
       'Worldwide activity counts compared with the usual level for the same weekday and month, for: news volume, satellite fire detections, military flights, vessel counts, vessel tracking gaps. One count per type for the whole world, not per country. Computed 2026-12-07 19:54 UTC.',
-      'No count is far enough from its usual level to be flagged right now. That covers only the activity types listed, not everything in World Monitor.',
+      'No count is flagged right now. A type is checked only once it has enough history for the same weekday and month, and this dataset does not say which types have it, so an empty list does not show that activity is normal. It covers only the activity types listed, not everything in World Monitor.',
     ].join('\n'));
 
     // Rows as server/worldmonitor/infrastructure/v1/list-temporal-anomalies.ts writes them.

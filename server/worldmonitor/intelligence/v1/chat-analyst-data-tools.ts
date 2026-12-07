@@ -687,8 +687,10 @@ export function buildGovernmentDebt(data: unknown, input: DatasetBuildInput): st
       + `${debt !== null ? `, about ${usdAmount(debt)}` : ''}`
       + ` (rank ${all.indexOf(r) + 1} of ${all.length}; ${clean(r.e.source, 50) || 'source not given'})`;
   };
+  // The seeder anchors the United States figure to the Treasury's own total and says so in the row's source.
+  const treasury = all.some((r) => r.code === 'US' && /treasury/i.test(clean(r.e.source, 50)));
   const lines = [
-    `General government gross debt for ${all.length} countries, as a share of GDP, from the IMF World Economic Outlook. The dollar figure is a running estimate from that ratio, not a reported number. ${snapshotLine(input.fetchedAt)}`.trim(),
+    `General government gross debt for ${all.length} countries, as a share of GDP, from the IMF World Economic Outlook. The dollar figure is a running estimate from that ratio, not a reported number${treasury ? ', except for the United States, where it runs from the Treasury\'s reported total' : ''}. ${snapshotLine(input.fetchedAt)}`.trim(),
   ];
   if (codes && listed.length === 0) {
     lines.push(`The dataset has no row for ${scopeLabel(input.scope!)}.`);
@@ -748,7 +750,10 @@ export function buildCountryMacro(macro: unknown, growth: unknown, labor: unknow
   }
   if (codes && inScope.length <= 6) return [...lines, ...inScope.flatMap((code) => countryMacroLine(code, parts) ?? [])].join('\n');
   // No country, or a whole region: rank by the indicator the question names.
-  const indicator = COUNTRY_MACRO_INDICATORS.find((ind) => ind.words.some((w) => input.question.includes(` ${w} `))) ?? COUNTRY_MACRO_INDICATORS[0]!;
+  // The longest phrase the question holds wins: "GDP per capita" is not a question about GDP growth.
+  const indicator = COUNTRY_MACRO_INDICATORS
+    .flatMap((ind) => ind.words.filter((w) => input.question.includes(` ${w} `)).map((word) => ({ ind, word })))
+    .sort((a, b) => b.word.length - a.word.length)[0]?.ind ?? COUNTRY_MACRO_INDICATORS[0]!;
   const ranked = (codes ? inScope : [...known])
     .flatMap((code) => {
       const entry = parts[indicator.part]![code];
@@ -817,18 +822,32 @@ export function buildTechEvents(data: unknown, input: DatasetBuildInput): string
 
 const FLOW_KIND: Record<string, string> = { outflow: 'people who have left', return: 'people who have returned', arrival: 'arrivals', death: 'dead or missing' };
 
-function flowLines(flow: Row, hosts: number): string[] {
+/** How a flow's total was counted. The seeder sums a "monthly" flow from 1 January and keeps each month beside it. */
+function flowSpan(flow: Row): string {
+  const measure = clean(flow.measure, 12);
+  const asOf = clean(flow.asOf, 10) || 'date not given';
+  if (measure === 'stock') return `in total, a count of people now registered, not a daily or monthly flow, as of ${asOf}`;
+  if (measure !== 'monthly') return `(${measure || 'period not given'} count), as of ${asOf}`;
+  // months[0] is the current, partial month.
+  const lastFull = rows(flow.months)[1];
+  const year = /^\d{4}/.exec(asOf)?.[0];
+  return `since 1 January${year ? ` ${year}` : ''}, a year-to-date count, not one month's`
+    + `${lastFull && num(lastFull.individuals) !== null ? `; ${int(num(lastFull.individuals)!)} in ${clean(lastFull.month, 7)}, the latest full month` : ''}; as of ${asOf}`;
+}
+
+/** `named` hosts lead, so a country the question asks about is not cut with the smaller ones. */
+function flowLines(flow: Row, hosts: number, named: ReadonlySet<string>): string[] {
   const total = num(flow.total);
-  const stock = clean(flow.measure, 12) === 'stock';
-  const countries = rows(flow.countries).sort((a, b) => (num(b.individuals) ?? 0) - (num(a.individuals) ?? 0));
-  const head = `  ${clean(flow.label, 70) || FLOW_KIND[clean(flow.kind, 12)] || 'Flow'}: ${total !== null ? int(total) : 'total not given'}`
-    + ` ${stock ? 'in total, a count of people now registered, not a daily or monthly flow' : `(${clean(flow.measure, 12) || 'period not given'} count)`}, as of ${clean(flow.asOf, 10) || 'date not given'}.`;
+  const countries = rows(flow.countries).sort((a, b) =>
+    Number(named.has(iso2(b.iso2))) - Number(named.has(iso2(a.iso2))) || (num(b.individuals) ?? 0) - (num(a.individuals) ?? 0));
+  const head = `  ${clean(flow.label, 70) || FLOW_KIND[clean(flow.kind, 12)] || 'Flow'}: ${total !== null ? int(total) : 'total not given'} ${flowSpan(flow)}.`;
   const hostText = countries.slice(0, hosts).map((c) => {
     const change = isRow(c.change) ? c.change : null;
     const delta = change ? num(change.delta) : null;
     return `${clean(c.country, 30)} ${int(num(c.individuals) ?? 0)} (${clean(c.date, 10)}${delta !== null ? `, ${delta >= 0 ? '+' : ''}${int(delta)} since ${clean(change!.since, 10)}` : ''})`;
   }).join('; ');
-  return hostText ? [head, `  By country: ${hostText}${countries.length > hosts ? `; and ${countries.length - hosts} more` : ''}.`] : [head];
+  const by = clean(flow.measure, 12) === 'monthly' ? 'By country, year to date' : 'By country';
+  return hostText ? [head, `  ${by}: ${hostText}${countries.length > hosts ? `; and ${countries.length - hosts} more` : ''}.`] : [head];
 }
 
 export function buildCrossBorderArrivals(data: unknown, input: DatasetBuildInput): string | null {
@@ -836,8 +855,11 @@ export function buildCrossBorderArrivals(data: unknown, input: DatasetBuildInput
   const all = rows(data.situations);
   if (all.length === 0) return null;
   const codes = input.scope ? scopeCodes(input.scope) : null;
+  // A regional situation has no origin of its own: each of its flows names where people left.
+  const leaves = (f: Row) => codes !== null && codes.has(iso2(f.origin));
+  const startsIn = (s: Row) => codes !== null && (codes.has(iso2(s.origin)) || rows(s.flows).some(leaves));
   const touches = (s: Row) => codes !== null
-    && (codes.has(iso2(s.origin)) || rows(s.flows).some((f) => rows(f.countries).some((c) => codes.has(iso2(c.iso2)))));
+    && (startsIn(s) || rows(s.flows).some((f) => rows(f.countries).some((c) => codes.has(iso2(c.iso2)))));
   const matched = codes ? all.filter(touches) : [];
   const lines = [
     `Cross-border displacement in ${all.length} situations the UN refugee agency (UNHCR) reports on its Operational Data Portal: people who have crossed a border, by the country now hosting them. ${snapshotLine(input.fetchedAt)}`.trim(),
@@ -855,10 +877,10 @@ export function buildCrossBorderArrivals(data: unknown, input: DatasetBuildInput
     return lines.join('\n');
   }
   // The situation that starts in a named country leads; one that only hosts it follows.
-  const ordered = [...matched].sort((a, b) => Number(codes.has(iso2(b.origin))) - Number(codes.has(iso2(a.origin))));
+  const ordered = [...matched].sort((a, b) => Number(startsIn(b)) - Number(startsIn(a)));
   const blocks = ordered.map((s) => [
     `- ${clean(s.name, 60)}${s.accelerating === true ? ' (accelerating)' : ''}:`,
-    ...rows(s.flows).slice(0, 2).flatMap((flow) => flowLines(flow, 4)),
+    ...rows(s.flows).sort((a, b) => Number(leaves(b)) - Number(leaves(a))).slice(0, 2).flatMap((flow) => flowLines(flow, 4, codes)),
   ].join('\n'));
   return fitRows(lines, blocks, `situations involving ${scopeLabel(input.scope!)}`, 3).join('\n');
 }
@@ -908,7 +930,7 @@ export function buildTemporalAnomalies(data: unknown, input: DatasetBuildInput):
     `Worldwide activity counts compared with the usual level for the same weekday and month, for: ${tracked.join(', ') || 'the tracked activity types'}. One count per type for the whole world, not per country. Computed ${computed ? `${computed} UTC` : utcMinute(input.fetchedAt)}.`,
   ];
   if (anomalies.length === 0) {
-    lines.push('No count is far enough from its usual level to be flagged right now. That covers only the activity types listed, not everything in World Monitor.');
+    lines.push('No count is flagged right now. A type is checked only once it has enough history for the same weekday and month, and this dataset does not say which types have it, so an empty list does not show that activity is normal. It covers only the activity types listed, not everything in World Monitor.');
     return lines.join('\n');
   }
   lines.push(`${anomalies.length} flagged:`);
