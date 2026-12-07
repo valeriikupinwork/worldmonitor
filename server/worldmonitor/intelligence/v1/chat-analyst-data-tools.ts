@@ -691,7 +691,7 @@ export function buildTechEvents(data: unknown, input: DatasetBuildInput): string
   const events = rows(data.events).filter((e) => typeof e.startDate === 'string' && clean(e.title, 120));
   const upcoming = events
     .filter((e) => String(e.endDate ?? e.startDate) >= today)
-    .sort((a, b) => String(a.startDate).localeCompare(String(b.startDate)));
+    .sort((a, b) => (String(a.startDate) < String(b.startDate) ? -1 : String(a.startDate) > String(b.startDate) ? 1 : 0));
   if (events.length === 0) return null;
   // Techmeme lists the industry's major conferences and earnings; dev.events adds local meetups.
   const major = upcoming.filter((e) => clean(e.source, 20) === 'techmeme');
