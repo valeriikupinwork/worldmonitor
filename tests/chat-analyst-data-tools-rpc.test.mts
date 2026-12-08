@@ -582,6 +582,11 @@ describe('#12114 blocks from a production snapshot', () => {
     const first = result.spikes[0];
     assert.match(body, new RegExp(`- ${first.term}: ${first.count} stories, ${first.multiplier.toFixed(1)} times its usual rate, ${first.uniqueSources} publishers\\. One headline: "`));
     assert.ok(body.length <= MAX_DATASET_BLOCK_CHARS);
+    // Every term is a row. The ones the size limit leaves no room to illustrate keep their figures.
+    const termRows = body.split('\n').filter((line) => line.startsWith('- '));
+    assert.deepEqual(termRows.map((line) => line.slice(2, line.indexOf(':'))), result.spikes.map((spike: { term: string }) => spike.term));
+    assert.ok(termRows.some((line) => !line.includes('One headline')), 'the snapshot is long enough that some rows go without a headline');
+    assert.doesNotMatch(body, /Shows \d+ of/);
 
     const closed = buildKeywordSpikes({ result, takedowns: null }, input('Which keywords are spiking?'))!;
     assert.doesNotMatch(closed, /One headline/);

@@ -2031,20 +2031,28 @@ export function buildKeywordSpikes(payload: unknown, input: DatasetBuildInput): 
     return lines.join('\n');
   }
   const { ordered } = namedFirst(spikes, input.question, (s) => clean(s.term, 40), ['keywords', 'keyword', 'spiking', 'spike', 'spikes', 'news', 'terms', 'trending']);
-  // The count comes first: with only the closing "7 of 10", four of four answers said seven terms were spiking.
+  // Every term the reader returned is listed. Rows cut at the size cap were read as the whole list:
+  // with "Shows 7 of 10", and then with the count stated first, four of four answers said seven terms were spiking.
   // A full list is the reader's limit, not a count of every term that passes.
   lines.push(spikes.length >= KEYWORD_SPIKE_ROWS
     ? `At least ${spikes.length} terms pass that test right now. No more than ${KEYWORD_SPIKE_ROWS} are read, so more may pass:`
     : `${plural(spikes.length, 'term')} ${spikes.length === 1 ? 'passes' : 'pass'} that test right now:`);
-  return fitRows(lines, ordered.map((s) => {
+  const figures = (s: Row) => {
     const rate = num(s.multiplier);
     const publishers = num(s.uniqueSources);
+    return `${plural(num(s.count)!, 'story', 'stories')}${rate !== null ? `, ${rate.toFixed(1)} times its usual rate` : ''}${publishers !== null ? `, ${plural(publishers, 'publisher')}` : ''}`;
+  };
+  const withHeadline = (s: Row) => {
     // Without the takedown list no headline is shown: one an operator removed must not come back here.
     const sample = takedowns ? filterRevokedUrls(rows(s.sampleHeadlines), takedowns).kept.find((h) => clean(h.title, 110)) : undefined;
-    return `- ${clean(s.term, 40)}: ${plural(num(s.count)!, 'story', 'stories')}`
-      + `${rate !== null ? `, ${rate.toFixed(1)} times its usual rate` : ''}${publishers !== null ? `, ${plural(publishers, 'publisher')}` : ''}`
-      + `${sample ? `. One headline: "${clean(sample.title, 110)}" (${clean(String(sample.source ?? '').split(',')[0], 40) || 'source not given'})` : ''}`;
-  }), 'terms', KEYWORD_SPIKE_ROWS).join('\n');
+    return `- ${clean(s.term, 40)}: ${figures(s)}${sample ? `. One headline: "${clean(sample.title, 110)}" (${clean(String(sample.source ?? '').split(',')[0], 40) || 'source not given'})` : ''}`;
+  };
+  // As many terms as fit carry a headline. The rest keep their figures, so no term is left out.
+  for (let headlined = ordered.length; headlined >= 0; headlined -= 1) {
+    const body = [...lines, ...ordered.slice(0, headlined).map(withHeadline), ...ordered.slice(headlined).map((s) => `- ${clean(s.term, 40)}: ${figures(s)}`)].join('\n');
+    if (body.length <= MAX_DATASET_BLOCK_CHARS || headlined === 0) return body;
+  }
+  return lines.join('\n');
 }
 
 // ── Blocks for the tools the router could not reach before #12114 ────────────
