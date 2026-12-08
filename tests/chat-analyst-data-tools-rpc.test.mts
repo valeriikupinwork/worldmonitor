@@ -629,6 +629,59 @@ describe('#12114 blocks from a production snapshot', () => {
   });
 });
 
+// ── Found in review of #12157 ────────────────────────────────────────────────
+
+describe('#12114 blocks read the question and the payload as written', () => {
+  const withFailingFetch = async (run: () => Promise<void>) => {
+    const originalFetch = globalThis.fetch;
+    globalThis.fetch = (async () => new Response('{}', { status: 500 })) as typeof fetch;
+    const restore = silenceWarnings();
+    try {
+      await run();
+    } finally {
+      restore();
+      globalThis.fetch = originalFetch;
+    }
+  };
+
+  it('energy shock: a closure given with a percent sign is modeled at that share, not as a full closure', async () => {
+    await withFailingFetch(async () => {
+      const block = await load(blockOf('compute_energy_shock'), 'How would a 40% closure of Hormuz affect Japan?');
+      assert.match(block.text, /energy shock model: Strait of Hormuz 40% closed\./);
+    });
+  });
+
+  it('energy shock: a chokepoint named outright wins over a region two chokepoints share, and a shared region alone is asked about', async () => {
+    await withFailingFetch(async () => {
+      const suez = await computeEnergyShock(source('How would closing the Suez Canal in the Red Sea affect Japan?'));
+      assert.equal(suez.chokepoint, 'Suez Canal');
+      const redSea = await computeEnergyShock(source('What if the Red Sea closed, how would Japan cope?'));
+      assert.equal(redSea.chokepoint, null);
+      assert.deepEqual(redSea.scenarios, []);
+    });
+    const keys = blockOf('get_chokepoint_dependencies').keys(NOW, source('Which countries depend on the Suez Canal through the Red Sea?')).flat();
+    assert.ok(keys.includes('supply-chain:chokepoint-dependencies:v1:slot:0:chokepoint:suez'), keys.join(', '));
+  });
+
+  it('oil trade: a refined product total says how many of the six products reported it', () => {
+    // India's JODI report gives no gasoline or jet fuel imports. Read as zero, the sum was given as all six products.
+    const body = buildOilTrade([payload('energy:oil-trade-series:v1'), payload('energy:jodi-oil:v1:IN')], input('How much crude oil does India import?'))!;
+    assert.match(body, /six main refined products together for 2026-03: demand 4,661 kb\/d, imports 433 kb\/d from the 4 of 6 products that reported it, exports 1,124 kb\/d\./);
+    const none = payload('energy:jodi-oil:v1:IN');
+    for (const id of ['gasoline', 'diesel', 'jet', 'fuelOil', 'lpg', 'naphtha']) none[id].importsKbd = null;
+    assert.match(buildOilTrade([payload('energy:oil-trade-series:v1'), none], input('How much crude oil does India import?'))!, /, imports not reported, /);
+  });
+
+  it('chokepoint dependencies: a country whose rows have no figure is not said to route nothing through the strait', () => {
+    const manifest = payload('supply-chain:chokepoint-dependencies:v1');
+    const shard = payload('supply-chain:chokepoint-dependencies:v1:slot:1:chokepoint:malacca_strait');
+    for (const d of shard.chokepoint.dependencies) if (d.countryIso2 === 'JP') d.state = 'insufficient_data';
+    const japan = buildChokepointDependencies([manifest, null, shard], input('How dependent is Japan on the Strait of Malacca?'))!;
+    assert.doesNotMatch(japan, /routes none/);
+    assert.match(japan, /Japan: \d+ rows? with no figure that can be shown, so how much of its imports goes through Strait of Malacca is not known here\. That is not a share of zero\./);
+  });
+});
+
 // ── Third-party text ─────────────────────────────────────────────────────────
 
 describe('#12114 blocks keep feed text on one line', () => {
