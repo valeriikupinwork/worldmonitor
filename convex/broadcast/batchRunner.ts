@@ -486,7 +486,7 @@ export const _prepareOrLoadNextChunk = internalMutation({
           : `ambiguous_chunk_with_opt_out: chunk ${pendingChunk.chunkIndex} was already dispatched before recipients changed; reconcile in Resend before resuming`;
         await ctx.db.patch(pendingChunk._id, {
           status: "failed",
-          recipients: [],
+          recipients: filtered,
           completedAt: now,
         });
         await ctx.db.patch(run._id, {
@@ -957,8 +957,14 @@ export const _markRunFailed = internalMutation({
 });
 
 export const _prepareResumeRun = internalMutation({
-  args: { runId: v.string(), leaseId: v.string() },
-  handler: async (ctx, { runId, leaseId }) => {
+  args: {
+    runId: v.string(),
+    leaseId: v.string(),
+    reconciledChunkResolution: v.optional(
+      v.union(v.literal("already_sent"), v.literal("not_sent")),
+    ),
+  },
+  handler: async (ctx, { runId, leaseId, reconciledChunkResolution }) => {
     const run = await ctx.db
       .query("batchBroadcastRuns")
       .withIndex("by_runId", (q) => q.eq("runId", runId))
@@ -975,11 +981,67 @@ export const _prepareResumeRun = internalMutation({
         reason: `killed:${run.killGateReason ?? "kill_gate_tripped"}`,
       };
     }
+    const now = Date.now();
     if (run.needsReconciliation) {
-      return {
-        resumable: false as const,
-        reason: `needs_reconciliation:${run.lastError ?? "manual_reconciliation_required"}`,
-      };
+      if (!reconciledChunkResolution) {
+        return {
+          resumable: false as const,
+          reason: `needs_reconciliation:${run.lastError ?? "manual_reconciliation_required"}`,
+        };
+      }
+      const failedChunk = await ctx.db
+        .query("batchBroadcastChunks")
+        .withIndex("by_runId_status", (q) => q.eq("runId", runId).eq("status", "failed"))
+        .first();
+      if (failedChunk) {
+        if (reconciledChunkResolution === "already_sent") {
+          for (const recipient of failedChunk.recipients) {
+            if (
+              await isRecipientAccountDeleting(
+                ctx,
+                recipient.targetType,
+                recipient.targetId,
+                recipient.normalizedEmail,
+              )
+            ) {
+              continue;
+            }
+            const existingStamp = await ctx.db
+              .query("batchBroadcastStamps")
+              .withIndex("by_campaign_email", (q) =>
+                q
+                  .eq("campaignId", run.campaignId)
+                  .eq("normalizedEmail", recipient.normalizedEmail),
+              )
+              .first();
+            if (!existingStamp) {
+              await ctx.db.insert("batchBroadcastStamps", {
+                campaignId: run.campaignId,
+                normalizedEmail: recipient.normalizedEmail,
+                waveId: run.waveId,
+                runId: run.runId,
+                sentAt: now,
+              });
+            }
+          }
+          await ctx.db.patch(failedChunk._id, {
+            status: "sent",
+            recipients: [],
+            completedAt: now,
+          });
+        } else {
+          const nextRecheckSeq = (failedChunk.recheckSeq ?? 0) + 1;
+          const baseKey = buildChunkIdempotencyKey(runId, failedChunk.chunkIndex);
+          await ctx.db.patch(failedChunk._id, {
+            status: "pending",
+            idempotencyKey: `${baseKey}:r${nextRecheckSeq}`,
+            recheckSeq: nextRecheckSeq,
+            dispatchedAt: undefined,
+            scrubbedAfterDispatch: undefined,
+            completedAt: undefined,
+          });
+        }
+      }
     }
     for (const activeStatus of ["queued", "sending", "paused"] as const) {
       const otherRuns = await ctx.db
@@ -996,7 +1058,6 @@ export const _prepareResumeRun = internalMutation({
         };
       }
     }
-    const now = Date.now();
     if (
       run.status === "sending" &&
       run.activeLeaseExpiresAt !== undefined &&
@@ -1008,6 +1069,7 @@ export const _prepareResumeRun = internalMutation({
       status: "sending",
       stopRequested: false,
       lastError: undefined,
+      needsReconciliation: undefined,
       activeLeaseId: leaseId,
       activeLeaseExpiresAt: now + LEASE_TTL_MS,
       updatedAt: now,
@@ -1545,6 +1607,9 @@ export const resumeBatchBroadcast = internalAction({
     runId: v.string(),
     dryRun: v.optional(v.boolean()),
     maxChunksPerInvocation: v.optional(v.number()),
+    reconciledChunkResolution: v.optional(
+      v.union(v.literal("already_sent"), v.literal("not_sent")),
+    ),
   },
   handler: async (ctx, args): Promise<ResumeBatchBroadcastResult> => {
     const dryRun = args.dryRun ?? true;
@@ -1566,6 +1631,7 @@ export const resumeBatchBroadcast = internalAction({
       await ctx.runMutation(internal.broadcast.batchRunner._prepareResumeRun, {
         runId: args.runId,
         leaseId,
+        reconciledChunkResolution: args.reconciledChunkResolution,
       });
     if (!prep.resumable) {
       return {

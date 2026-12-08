@@ -706,21 +706,23 @@ async function eraseEmailKeyed(
 ): Promise<{ writes: number; done: boolean }> {
   let writes = 0;
 
-  // Strip recipients directly linked by deletion.userId from pending batch
-  // broadcast chunks regardless of whether verifiedEmail was captured.
-  const pendingChunksByUser = await ctx.db
-    .query("batchBroadcastChunks")
-    .withIndex("by_status", (q) => q.eq("status", "pending"))
-    .collect();
-  for (const chunk of pendingChunksByUser) {
-    const filtered = chunk.recipients.filter((r) => r.targetId !== deletion.userId);
-    if (filtered.length !== chunk.recipients.length) {
-      await ctx.db.patch(chunk._id, {
-        recipients: filtered,
-        ...(chunk.dispatchedAt !== undefined ? { scrubbedAfterDispatch: true } : {}),
-      });
-      writes += 1;
-      if (writes >= budget) return { writes, done: false };
+  // Strip recipients directly linked by deletion.userId from pending or failed
+  // (awaiting reconciliation) batch broadcast chunks regardless of verifiedEmail.
+  for (const chunkStatus of ["pending", "failed"] as const) {
+    const chunksByUser = await ctx.db
+      .query("batchBroadcastChunks")
+      .withIndex("by_status", (q) => q.eq("status", chunkStatus))
+      .collect();
+    for (const chunk of chunksByUser) {
+      const filtered = chunk.recipients.filter((r) => r.targetId !== deletion.userId);
+      if (filtered.length !== chunk.recipients.length) {
+        await ctx.db.patch(chunk._id, {
+          recipients: filtered,
+          ...(chunk.dispatchedAt !== undefined ? { scrubbedAfterDispatch: true } : {}),
+        });
+        writes += 1;
+        if (writes >= budget) return { writes, done: false };
+      }
     }
   }
 
@@ -804,22 +806,23 @@ async function eraseEmailKeyed(
     if (writes >= budget) return { writes, done: false };
   }
 
-  // Pending batch broadcast chunks hold temporary recipient lists while in flight;
-  // completed chunks clear `recipients: []` on completion. Strip the erased email
-  // from any pending chunk and flag dispatched chunks for reconciliation.
-  const pendingChunks = await ctx.db
-    .query("batchBroadcastChunks")
-    .withIndex("by_status", (q) => q.eq("status", "pending"))
-    .collect();
-  for (const chunk of pendingChunks) {
-    const filtered = chunk.recipients.filter((r) => r.normalizedEmail !== email);
-    if (filtered.length !== chunk.recipients.length) {
-      await ctx.db.patch(chunk._id, {
-        recipients: filtered,
-        ...(chunk.dispatchedAt !== undefined ? { scrubbedAfterDispatch: true } : {}),
-      });
-      writes += 1;
-      if (writes >= budget) return { writes, done: false };
+  // Pending or failed (awaiting reconciliation) batch broadcast chunks hold
+  // temporary recipient lists; completed chunks clear `recipients: []`.
+  for (const chunkStatus of ["pending", "failed"] as const) {
+    const chunksByEmail = await ctx.db
+      .query("batchBroadcastChunks")
+      .withIndex("by_status", (q) => q.eq("status", chunkStatus))
+      .collect();
+    for (const chunk of chunksByEmail) {
+      const filtered = chunk.recipients.filter((r) => r.normalizedEmail !== email);
+      if (filtered.length !== chunk.recipients.length) {
+        await ctx.db.patch(chunk._id, {
+          recipients: filtered,
+          ...(chunk.dispatchedAt !== undefined ? { scrubbedAfterDispatch: true } : {}),
+        });
+        writes += 1;
+        if (writes >= budget) return { writes, done: false };
+      }
     }
   }
 
