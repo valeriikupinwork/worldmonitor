@@ -1,0 +1,347 @@
+import {
+  DEFAULT_REPLY_TO,
+  ResendSendError,
+  fetchResendWithRateLimitRetry,
+} from "../lib/resendEmail";
+import { extractDomain } from "../lib/emailShape";
+import { isReservedTestEmailDomain } from "./_reservedTestEmail";
+
+export const RESEND_EMAILS_BATCH_URL = "https://api.resend.com/emails/batch";
+export const RESEND_BATCH_MAX_SIZE = 100;
+export const DEFAULT_BROADCAST_FROM = "WorldMonitor <news@mail.worldmonitor.app>";
+export const BROADCAST_FROM_ENV = "BROADCAST_FROM_EMAIL";
+export const DEFAULT_BROADCAST_REPLY_TO = DEFAULT_REPLY_TO;
+export const DEFAULT_BATCH_PACING_MS = 400;
+export const MIN_BATCH_PACING_MS = 334;
+
+const DEFAULT_TIMEOUT_MS = 15_000;
+const DEFAULT_USER_AGENT = "worldmonitor-convex-broadcast/1.0 (+https://worldmonitor.app)";
+const MAX_EMAIL_LENGTH = 320;
+const LOCAL_PART_RE = /^[A-Za-z0-9.!#$%&'*+/=?^_`{|}~-]+$/;
+const DOMAIN_LABEL_RE = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/;
+
+export type BroadcastBatchTag = {
+  name: string;
+  value: string;
+};
+
+export type BroadcastBatchMessage = {
+  from?: string;
+  to: string;
+  subject: string;
+  html: string;
+  text: string;
+  replyTo?: string;
+  headers?: Record<string, string>;
+  tags?: readonly BroadcastBatchTag[];
+};
+
+export type BroadcastBatchSendOptions = {
+  idempotencyKey: string;
+  stillWanted?: () => Promise<boolean>;
+};
+
+export type BroadcastBatchSendOutcome =
+  | { status: "sent"; ids: Array<string | null> }
+  | { status: "withdrawn" };
+
+export interface BroadcastBatchTransport {
+  readonly name: string;
+  readonly maxBatchSize: number;
+  sendBatch(
+    messages: readonly BroadcastBatchMessage[],
+    options: BroadcastBatchSendOptions,
+  ): Promise<BroadcastBatchSendOutcome>;
+}
+
+export type EmailValidationResult =
+  | { ok: true; normalizedEmail: string }
+  | { ok: false; reason: "empty" | "malformed" | "reserved_domain" };
+
+export function resolveBroadcastFrom(override?: string): string {
+  const candidate = override?.trim() || process.env[BROADCAST_FROM_ENV]?.trim();
+  return candidate && candidate.length > 0 ? candidate : DEFAULT_BROADCAST_FROM;
+}
+
+export function sanitizeResendTagValue(raw: string): string {
+  const cleaned = raw.replace(/[^A-Za-z0-9_-]/g, "_").slice(0, 256);
+  return cleaned.length > 0 ? cleaned : "unknown";
+}
+
+export function buildChunkIdempotencyKey(runId: string, chunkIndex: number): string {
+  return `wm-batch:${runId}:${chunkIndex}`;
+}
+
+export function buildBisectIdempotencyKey(
+  baseKey: string,
+  start: number,
+  end: number,
+): string {
+  return `${baseKey}:${start}-${end}`;
+}
+
+export function validateBroadcastEmail(raw: string): EmailValidationResult {
+  if (typeof raw !== "string") return { ok: false, reason: "empty" };
+  const trimmed = raw.trim();
+  if (trimmed.length === 0) return { ok: false, reason: "empty" };
+  if (trimmed.length > MAX_EMAIL_LENGTH || /[\r\n\t\s]/.test(trimmed)) {
+    return { ok: false, reason: "malformed" };
+  }
+  const domain = extractDomain(trimmed);
+  if (!domain) return { ok: false, reason: "malformed" };
+  const at = trimmed.indexOf("@");
+  const local = trimmed.slice(0, at);
+  if (
+    local.length === 0 ||
+    local.length > 64 ||
+    local.startsWith(".") ||
+    local.endsWith(".") ||
+    local.includes("..") ||
+    !LOCAL_PART_RE.test(local)
+  ) {
+    return { ok: false, reason: "malformed" };
+  }
+  if (isReservedTestEmailDomain(trimmed)) {
+    return { ok: false, reason: "reserved_domain" };
+  }
+  const labels = domain.split(".");
+  if (labels.length < 2 || labels[labels.length - 1]!.length < 2) {
+    return { ok: false, reason: "malformed" };
+  }
+  if (!labels.every((label) => DOMAIN_LABEL_RE.test(label))) {
+    return { ok: false, reason: "malformed" };
+  }
+  return { ok: true, normalizedEmail: trimmed.toLowerCase() };
+}
+
+export function buildResendBatchItemPayload(
+  message: BroadcastBatchMessage,
+  defaultFrom: string,
+  defaultReplyTo: string,
+): Record<string, unknown> {
+  const item: Record<string, unknown> = {
+    from: message.from?.trim() || defaultFrom,
+    to: [message.to],
+    subject: message.subject,
+    html: message.html,
+    text: message.text,
+    reply_to: message.replyTo?.trim() || defaultReplyTo,
+  };
+  if (message.headers && Object.keys(message.headers).length > 0) {
+    item.headers = message.headers;
+  }
+  if (message.tags && message.tags.length > 0) {
+    item.tags = message.tags;
+  }
+  return item;
+}
+
+export type ResendBatchTransportOptions = {
+  apiKey: string;
+  defaultFrom?: string;
+  defaultReplyTo?: string;
+  timeoutMs?: number;
+  userAgent?: string;
+  fetchImpl?: typeof fetch;
+};
+
+export class ResendBatchTransport implements BroadcastBatchTransport {
+  readonly name = "resend-batch";
+  readonly maxBatchSize = RESEND_BATCH_MAX_SIZE;
+  private readonly apiKey: string;
+  private readonly defaultFrom: string;
+  private readonly defaultReplyTo: string;
+  private readonly timeoutMs: number;
+  private readonly userAgent: string;
+  private readonly fetchImpl: typeof fetch;
+
+  constructor(options: ResendBatchTransportOptions) {
+    this.apiKey = options.apiKey;
+    this.defaultFrom = resolveBroadcastFrom(options.defaultFrom);
+    this.defaultReplyTo = options.defaultReplyTo?.trim() || DEFAULT_BROADCAST_REPLY_TO;
+    this.timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
+    this.userAgent = options.userAgent ?? DEFAULT_USER_AGENT;
+    this.fetchImpl = options.fetchImpl ?? ((...args) => globalThis.fetch(...args));
+  }
+
+  async sendBatch(
+    messages: readonly BroadcastBatchMessage[],
+    options: BroadcastBatchSendOptions,
+  ): Promise<BroadcastBatchSendOutcome> {
+    if (messages.length === 0) {
+      return { status: "sent", ids: [] };
+    }
+    if (messages.length > this.maxBatchSize) {
+      throw new Error(
+        `[ResendBatchTransport] batch size ${messages.length} exceeds max ${this.maxBatchSize}`,
+      );
+    }
+
+    const payload = messages.map((message) =>
+      buildResendBatchItemPayload(message, this.defaultFrom, this.defaultReplyTo),
+    );
+    const body = JSON.stringify(payload);
+    const headers: Record<string, string> = {
+      "Content-Type": "application/json",
+      Authorization: `Bearer ${this.apiKey}`,
+      "User-Agent": this.userAgent,
+      "Idempotency-Key": options.idempotencyKey,
+    };
+
+    const doFetch = () =>
+      this.fetchImpl(RESEND_EMAILS_BATCH_URL, {
+        method: "POST",
+        headers,
+        body,
+        signal: AbortSignal.timeout(this.timeoutMs),
+      });
+
+    const res = options.stillWanted
+      ? await fetchResendWithRateLimitRetry(doFetch, options.stillWanted)
+      : await fetchResendWithRateLimitRetry(doFetch);
+
+    if (res === null) {
+      return { status: "withdrawn" };
+    }
+    if (!res.ok) {
+      const errorBody = typeof res.text === "function" ? await res.text().catch(() => "") : "";
+      throw new ResendSendError(res.status, errorBody);
+    }
+
+    const json =
+      typeof res.json === "function"
+        ? ((await res.json().catch(() => null)) as {
+            data?: Array<{ id?: unknown }>;
+          } | null)
+        : null;
+    const ids = messages.map((_, idx) => {
+      const id = json?.data?.[idx]?.id;
+      return typeof id === "string" ? id : null;
+    });
+    return { status: "sent", ids };
+  }
+}
+
+export class BatchPacer {
+  private readonly minIntervalMs: number;
+  private readonly now: () => number;
+  private readonly sleep: (ms: number) => Promise<void>;
+  private lastCallAt: number | null = null;
+
+  constructor(options?: {
+    pacingMs?: number;
+    now?: () => number;
+    sleep?: (ms: number) => Promise<void>;
+  }) {
+    const requested = options?.pacingMs ?? DEFAULT_BATCH_PACING_MS;
+    this.minIntervalMs = Math.max(requested, MIN_BATCH_PACING_MS);
+    this.now = options?.now ?? (() => Date.now());
+    this.sleep =
+      options?.sleep ?? ((ms) => new Promise<void>((resolve) => setTimeout(resolve, ms)));
+  }
+
+  get intervalMs(): number {
+    return this.minIntervalMs;
+  }
+
+  async waitTurn(): Promise<void> {
+    const current = this.now();
+    if (this.lastCallAt !== null) {
+      const elapsed = current - this.lastCallAt;
+      const remaining = this.minIntervalMs - elapsed;
+      if (remaining > 0) {
+        await this.sleep(remaining);
+      }
+    }
+    this.lastCallAt = this.now();
+  }
+}
+
+export type SentBatchRecipient = {
+  email: string;
+  messageId: string | null;
+};
+
+export type RejectedBatchRecipient = {
+  email: string;
+  status: number;
+  body: string;
+};
+
+export type BisectSendResult = {
+  sent: SentBatchRecipient[];
+  rejected: RejectedBatchRecipient[];
+  withdrawn: boolean;
+  attempts: number;
+};
+
+export async function sendChunkWithBisect(args: {
+  transport: BroadcastBatchTransport;
+  messages: readonly BroadcastBatchMessage[];
+  baseIdempotencyKey: string;
+  pacer?: BatchPacer;
+  stillWanted?: () => Promise<boolean>;
+}): Promise<BisectSendResult> {
+  const { transport, messages, baseIdempotencyKey, pacer, stillWanted } = args;
+  const sent: SentBatchRecipient[] = [];
+  const rejected: RejectedBatchRecipient[] = [];
+  let withdrawn = false;
+  let attempts = 0;
+
+  async function sendRange(start: number, end: number, isRoot: boolean): Promise<void> {
+    if (withdrawn || start > end) return;
+    if (stillWanted && !(await stillWanted())) {
+      withdrawn = true;
+      return;
+    }
+
+    const slice = messages.slice(start, end + 1);
+    const idempotencyKey = isRoot
+      ? baseIdempotencyKey
+      : buildBisectIdempotencyKey(baseIdempotencyKey, start, end);
+
+    if (pacer) {
+      await pacer.waitTurn();
+    }
+    attempts++;
+
+    try {
+      const outcome = await transport.sendBatch(slice, {
+        idempotencyKey,
+        stillWanted,
+      });
+      if (outcome.status === "withdrawn") {
+        withdrawn = true;
+        return;
+      }
+      for (let i = 0; i < slice.length; i++) {
+        sent.push({
+          email: slice[i]!.to,
+          messageId: outcome.ids[i] ?? null,
+        });
+      }
+    } catch (err) {
+      if (err instanceof ResendSendError && (err.status === 422 || err.status === 400)) {
+        if (slice.length === 1) {
+          rejected.push({
+            email: slice[0]!.to,
+            status: err.status,
+            body: err.body,
+          });
+          return;
+        }
+        const mid = Math.floor((start + end) / 2);
+        await sendRange(start, mid, false);
+        await sendRange(mid + 1, end, false);
+        return;
+      }
+      throw err;
+    }
+  }
+
+  if (messages.length > 0) {
+    await sendRange(0, messages.length - 1, true);
+  }
+
+  return { sent, rejected, withdrawn, attempts };
+}
