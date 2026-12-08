@@ -232,7 +232,11 @@ describe('#12114 blocks from a production snapshot', () => {
     assert.doesNotMatch(body, /\b0 t\b|0 tonnes/);
     assert.match(body, /Highest gold share of reserves among 20 large holders: Kazakhstan 78\.1%/);
     assert.match(body, /SPDR Gold Shares \(GLD\), the largest gold ETF, held 1,034\.43 tonnes on 2026-12-07/);
-    assert.match(body, /managed-money funds hold 121,284 long and 28,722 short contracts, a net change of -7,962 contracts on the week/);
+    // The net position is worked out here. Given only the two sides, two answers called the 28,722 short side a net short.
+    assert.match(body, /managed-money funds are net long by 92,562 contracts \(121,284 long, 28,722 short\), a net change of -7,962 contracts on the week/);
+    const short = payload('market:cot:v1');
+    Object.assign(short.instruments.find((i: { code: string }) => i.code === 'GC').managedMoney, { longPositions: 10_000, shortPositions: 12_500 });
+    assert.match(buildGoldMarket(payload('market:gold-extended:v1'), null, null, short, input('gold'))!, /managed-money funds are net short by 2,500 contracts \(10,000 long, 12,500 short\)/);
 
     // The same series in ounces carries tonnes and the 12-month movers.
     const reserves = payload('market:gold-cb-reserves:v1');
@@ -304,6 +308,14 @@ describe('#12114 blocks from a production snapshot', () => {
     assert.match(body, /India, its own report to JODI for 2026-03: crude oil imports 4,497 kb\/d, crude exports not reported, crude production 556 kb\/d/);
     assert.match(body, /Crude that India declared importing from the exporters in the series, by supplier, from UN Comtrade: Russia 2,080 kb\/d \(2026-08\), Saudi Arabia 326 kb\/d \(2026-08\)\./);
     assert.match(body, /Do not add these into a total for India/);
+
+    // A country that reports both sides gets the difference, so imports above exports are not read as a net exporter.
+    const usa = payload('energy:jodi-oil:v1:IN');
+    Object.assign(usa.crude, { importsKbd: 6398, exportsKbd: 4021 });
+    assert.match(buildOilTrade([payload('energy:oil-trade-series:v1'), usa], input('How much crude oil does India import?'))!, /crude oil imports 6,398 kb\/d, crude exports 4,021 kb\/d \(a net crude importer by 2,377 kb\/d\), crude production/);
+    Object.assign(usa.crude, { importsKbd: 100, exportsKbd: 900 });
+    assert.match(buildOilTrade([payload('energy:oil-trade-series:v1'), usa], input('How much crude oil does India import?'))!, /crude exports 900 kb\/d \(a net crude exporter by 800 kb\/d\)/);
+    assert.doesNotMatch(body, /a net crude/);
 
     const missing = buildOilTrade([payload('energy:oil-trade-series:v1'), null], input('How much crude oil does India import?'))!;
     assert.match(missing, /India: no JODI oil report was read for this answer/);

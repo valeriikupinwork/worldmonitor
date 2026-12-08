@@ -47,7 +47,7 @@ import { buildWatchedSiteImagery, type SiteImageryBlock } from './chat-analyst-s
 import { hasGeoScope, matchPlaces, resolveGeoScope, scopeMacroRegions, type GeoScope } from './chat-analyst-geo-scope';
 import { dropGenericQuestionWords, isSameStory, normalizeRetrievalQuery, retrievalKeywordVariants, toStory, type Story } from './chat-analyst-retrieval';
 import { stripSourceSuffix } from '../../../../shared/headline-words';
-import { followUpSubjectIndex, isPlaceOnlyFollowUp, resolveDatasetIntents, routingQuestion, type AnalystDatasetBlock } from './chat-analyst-datasets';
+import { countryName, followUpSubjectIndex, isPlaceOnlyFollowUp, resolveDatasetIntents, routingQuestion, type AnalystDatasetBlock } from './chat-analyst-datasets';
 import { loadDatasetBlocksWithRoute, routeDataTools, type DataRoute } from './chat-analyst-data-router';
 import { loadAnalystStockTechnicals, type StockHistoryFetcher } from './chat-analyst-stock-technicals';
 import { resolveRetrievalQueries } from './chat-analyst-query-translate';
@@ -1087,8 +1087,9 @@ async function buildGasStorage(): Promise<string | undefined> {
     );
     if (entries.length === 0) return undefined;
     const sorted = entries.sort((a, b) => a.fillPct - b.fillPct).slice(0, 5);
-    const parts = sorted.map((e) => `${e.iso2}: ${e.fillPct.toFixed(1)}%${e.trend ? ` (${e.trend})` : ''}`);
-    return parts.join(' | ');
+    // The source is Gas Infrastructure Europe. A bare code let Slovakia's SK be read as South Korea.
+    const parts = sorted.map((e) => `${countryName(e.iso2)} ${e.fillPct.toFixed(1)}%${e.trend ? ` (${e.trend})` : ''}`);
+    return `Europe only, lowest fill first: ${parts.join(' | ')}`;
   } catch {
     return undefined;
   }

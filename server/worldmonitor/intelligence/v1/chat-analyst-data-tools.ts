@@ -1443,7 +1443,11 @@ function goldPositioningLine(cot: unknown): string | null {
   if (!gold || !funds || num(funds.longPositions) === null || num(funds.shortPositions) === null) return null;
   const weekly = num(funds.wowNetDelta);
   const interest = num(gold.openInterest);
-  return `CFTC report of ${clean(gold.reportDate, 10) || 'date not given'} on COMEX gold futures: managed-money funds hold ${int(num(funds.longPositions)!)} long and ${int(num(funds.shortPositions)!)} short contracts`
+  const long = num(funds.longPositions)!;
+  const short = num(funds.shortPositions)!;
+  // The net is worked out here. Given only the two sides, the short side was reported as a net short.
+  const net = long === short ? 'hold equal long and short positions' : `are net ${long > short ? 'long' : 'short'} by ${int(Math.abs(long - short))} contracts`;
+  return `CFTC report of ${clean(gold.reportDate, 10) || 'date not given'} on COMEX gold futures: managed-money funds ${net} (${int(long)} long, ${int(short)} short)`
     + `${weekly !== null ? `, a net change of ${weekly > 0 ? '+' : ''}${int(weekly)} contracts on the week` : ''}${interest !== null ? `; open interest ${int(interest)} contracts` : ''}.`;
 }
 
@@ -1627,8 +1631,14 @@ function jodiBalanceLines(label: string, jodi: Row): string[] {
   const figure = (v: unknown) => (num(v) !== null ? `${int(num(v)!)} kb/d` : 'not reported');
   const products = ['gasoline', 'diesel', 'jet', 'fuelOil', 'lpg', 'naphtha'].map((id) => (isRow(jodi[id]) ? jodi[id] as Row : {}));
   const sum = (field: string) => products.reduce((total, p) => total + (num(p[field]) ?? 0), 0);
+  const imports = num(crude.importsKbd);
+  const exports = num(crude.exportsKbd);
+  // With both sides reported the difference is stated: imports above exports were read as a net exporter.
+  const net = imports !== null && exports !== null && imports !== exports
+    ? ` (a net crude ${imports > exports ? 'importer' : 'exporter'} by ${int(Math.abs(imports - exports))} kb/d)`
+    : '';
   return [
-    `${label}, its own report to JODI for ${month}: crude oil imports ${figure(crude.importsKbd)}, crude exports ${figure(crude.exportsKbd)}, crude production ${figure(crude.productionKbd)}, refinery intake ${figure(crude.refineryIntakeKbd)}.`,
+    `${label}, its own report to JODI for ${month}: crude oil imports ${figure(crude.importsKbd)}, crude exports ${figure(crude.exportsKbd)}${net}, crude production ${figure(crude.productionKbd)}, refinery intake ${figure(crude.refineryIntakeKbd)}.`,
     `${label}, six main refined products together for ${month}: demand ${int(sum('demandKbd'))} kb/d, imports ${int(sum('importsKbd'))} kb/d, exports ${int(sum('exportsKbd'))} kb/d.`,
   ];
 }
@@ -2367,7 +2377,7 @@ export const ANALYST_DATA_TOOLS: readonly AnalystDataTool[] = [
   },
   {
     tool: 'get_oil_trade_series',
-    catalog: 'Oil volumes by country in barrels a day: how much crude a country imports, exports, produces and refines, its fuel demand, and which exporters supply it. Not prices',
+    catalog: 'Oil volumes by country in barrels a day: how much crude a country imports, exports, produces and refines, its fuel demand, and which exporters supply it. Not prices, and not stock or inventory levels',
     datasets: { oil_trade: OIL_TRADE },
   },
   {
