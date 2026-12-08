@@ -427,7 +427,7 @@ export const ANALYST_DATA_TOOLS: readonly AnalystDataTool[] = [
   },
   {
     tool: 'get_gold_intelligence',
-    catalog: 'Gold only: the gold price and its change, central-bank gold reserves and buying, the largest gold fund\'s holdings, and futures positioning',
+    catalog: 'Gold market figures only: the gold price and its change, central-bank gold reserves and buying, the largest gold fund\'s holdings, and futures positioning. Not why gold behaves as it does',
     datasets: { gold: GOLD_MARKET },
   },
   {
@@ -442,7 +442,7 @@ export const ANALYST_DATA_TOOLS: readonly AnalystDataTool[] = [
   },
   {
     tool: 'get_oil_trade_series',
-    catalog: 'Oil volumes by country in barrels a day: how much crude a country imports, exports, produces and refines, its fuel demand, and which exporters supply it. Not prices, and not stock or inventory levels',
+    catalog: 'Oil trade volumes by country in barrels a day: how much crude a country imports, exports, produces and refines, its fuel demand, and which exporters supply it. No inventories, stockpiles or strategic reserves, and no prices',
     datasets: { oil_trade: OIL_TRADE },
   },
   {
