@@ -2,6 +2,7 @@ import { afterEach, describe, expect, test, vi } from "vitest";
 import {
   BROADCAST_FROM_ENV,
   BatchPacer,
+  BatchPartialSendError,
   DEFAULT_BATCH_PACING_MS,
   DEFAULT_BROADCAST_FROM,
   DEFAULT_BROADCAST_REPLY_TO,
@@ -10,6 +11,8 @@ import {
   RESEND_EMAILS_BATCH_URL,
   ResendBatchTransport,
   buildChunkIdempotencyKey,
+  computeBatchPayloadHash,
+  isRecipientValidationError,
   resolveBroadcastFrom,
   sendChunkWithBisect,
   validateBroadcastEmail,
@@ -283,5 +286,239 @@ describe("sendChunkWithBisect", () => {
       }),
     ).rejects.toThrow(/Resend 422/);
     expect(calls).toBe(1);
+  });
+
+  test("records failing sub-slice idempotencyKey on BatchPartialSendError", async () => {
+    let call = 0;
+    const transport: BroadcastBatchTransport = {
+      name: "partial-500-mock",
+      maxBatchSize: 100,
+      async sendBatch(messages) {
+        call++;
+        if (call === 1) {
+          throw new ResendSendError(422, "Invalid `to` field");
+        }
+        if (call === 2) {
+          return { status: "sent", ids: messages.map((_, i) => `ok_${i}`) };
+        }
+        throw new ResendSendError(500, "downstream_timeout");
+      },
+    };
+
+    let caught: unknown;
+    try {
+      await sendChunkWithBisect({
+        transport,
+        messages: [makeMessage("a@acme.io"), makeMessage("b@acme.io")],
+        baseIdempotencyKey: "wm-batch:run_part:0",
+      });
+    } catch (err) {
+      caught = err;
+    }
+
+    expect(caught).toBeInstanceOf(BatchPartialSendError);
+    const partial = caught as BatchPartialSendError;
+    expect(partial.sent.map((s) => s.email)).toEqual(["a@acme.io"]);
+    expect(partial.failedIdempotencyKey).toBe("wm-batch:run_part:0:1-1");
+  });
+
+  test("skips redundant post-wait stillWanted check when pacer does not sleep and passes active slice", async () => {
+    const seenSlices: string[][] = [];
+    const pacer = new BatchPacer({
+      pacingMs: 400,
+      now: () => 10_000,
+      sleep: async () => undefined,
+    });
+    const transport: BroadcastBatchTransport = {
+      name: "slice-check-mock",
+      maxBatchSize: 100,
+      async sendBatch(messages) {
+        return { status: "sent", ids: messages.map((_, i) => `ok_${i}`) };
+      },
+    };
+
+    const result = await sendChunkWithBisect({
+      transport,
+      messages: [makeMessage("a@acme.io"), makeMessage("b@acme.io")],
+      baseIdempotencyKey: "wm-batch:run_slice:0",
+      pacer,
+      stillWanted: async (slice) => {
+        seenSlices.push(slice.map((m) => m.to));
+        return "active";
+      },
+    });
+
+    expect(result.sent).toHaveLength(2);
+    // First send does not sleep, so stillWanted is called only once before send.
+    expect(seenSlices).toEqual([["a@acme.io", "b@acme.io"]]);
+  });
+
+  test("does not invoke onBeforeFirstSend when initial stillWanted withdraws and propagates withdrawalReason", async () => {
+    let beforeCalled = false;
+    let sendCalled = false;
+    const transport: BroadcastBatchTransport = {
+      name: "withdraw-before-send-mock",
+      maxBatchSize: 100,
+      async sendBatch() {
+        sendCalled = true;
+        return { status: "sent", ids: [] };
+      },
+    };
+
+    const result = await sendChunkWithBisect({
+      transport,
+      messages: [makeMessage("a@acme.io")],
+      baseIdempotencyKey: "wm-batch:run_prewithdraw:0",
+      stillWanted: async () => "recipients_changed",
+      onBeforeFirstSend: async () => {
+        beforeCalled = true;
+        return "active";
+      },
+    });
+
+    expect(beforeCalled).toBe(false);
+    expect(sendCalled).toBe(false);
+    expect(result.withdrawn).toBe(true);
+    expect(result.withdrawalReason).toBe("recipients_changed");
+  });
+});
+
+describe("isRecipientValidationError", () => {
+  test("rejects generic English 'to', testing-domain, quota, and auth errors", () => {
+    expect(
+      isRecipientValidationError(
+        "You can only send testing emails to your own email address (test@resend.dev). To send emails to other recipients, please verify a domain at resend.com/domains",
+      ),
+    ).toBe(false);
+    expect(isRecipientValidationError("Unable to process request")).toBe(false);
+    expect(isRecipientValidationError("Daily limit exceeded for sending to external domains")).toBe(
+      false,
+    );
+    expect(isRecipientValidationError("Monthly quota exceeded")).toBe(false);
+    expect(isRecipientValidationError("Unauthorized API key")).toBe(false);
+    expect(isRecipientValidationError("The from domain is not verified")).toBe(false);
+  });
+
+  test("matches explicit recipient validation errors", () => {
+    expect(isRecipientValidationError("Invalid `to` field")).toBe(true);
+    expect(isRecipientValidationError("to[3] is not a valid email")).toBe(true);
+    expect(isRecipientValidationError("Invalid recipient email address")).toBe(true);
+    expect(isRecipientValidationError("malformed email address")).toBe(true);
+    expect(isRecipientValidationError("recipient is invalid")).toBe(true);
+  });
+});
+
+describe("ResendBatchTransport error, withdrawal, and pacing hooks", () => {
+  test("throws ResendSendError with status and body on non-2xx responses", async () => {
+    const transport = new ResendBatchTransport({
+      apiKey: "re_test_key",
+      fetchImpl: (async () =>
+        new Response('{"message":"invalid_to_field"}', { status: 422 })) as typeof fetch,
+    });
+
+    await expect(
+      transport.sendBatch([makeMessage("a@acme.io")], { idempotencyKey: "wm-batch:err:0" }),
+    ).rejects.toMatchObject({
+      name: "ResendSendError",
+      status: 422,
+      body: '{"message":"invalid_to_field"}',
+    });
+  });
+
+  test("withdraws cleanly during 429 retry when stillWanted returns false", async () => {
+    const restore = setResendRetrySleepForTests(async () => undefined);
+    try {
+      let attempt = 0;
+      const transport = new ResendBatchTransport({
+        apiKey: "re_test_key",
+        fetchImpl: (async () => {
+          attempt++;
+          return new Response("rate limited", {
+            status: 429,
+            headers: { "retry-after": "1" },
+          });
+        }) as typeof fetch,
+      });
+
+      const outcome = await transport.sendBatch([makeMessage("ok@acme.io")], {
+        idempotencyKey: "wm-batch:run_429_withdraw:0",
+        stillWanted: async () => false,
+      });
+      expect(attempt).toBe(1);
+      expect(outcome).toEqual({ status: "withdrawn" });
+    } finally {
+      restore();
+    }
+  });
+
+  test("invokes onHttpAttempt before 429 retry so pacer tracks retry HTTP traffic", async () => {
+    const restore = setResendRetrySleepForTests(async () => undefined);
+    try {
+      let attempt = 0;
+      let retryHookCalls = 0;
+      const transport = new ResendBatchTransport({
+        apiKey: "re_test_key",
+        fetchImpl: (async () => {
+          attempt++;
+          if (attempt === 1) {
+            return new Response("rate limited", {
+              status: 429,
+              headers: { "retry-after": "1" },
+            });
+          }
+          return new Response(JSON.stringify({ data: [{ id: "em_retry" }] }), { status: 200 });
+        }) as typeof fetch,
+      });
+
+      const outcome = await transport.sendBatch([makeMessage("ok@acme.io")], {
+        idempotencyKey: "wm-batch:run_429_pace:0",
+        onHttpAttempt: async () => {
+          retryHookCalls++;
+        },
+      });
+      expect(attempt).toBe(2);
+      expect(retryHookCalls).toBe(1);
+      expect(outcome).toEqual({ status: "sent", ids: ["em_retry"] });
+    } finally {
+      restore();
+    }
+  });
+
+  test("BatchPacer honors seeded nextAllowedAt across invocations and reports whether it waited", async () => {
+    let clock = 1_100;
+    const sleeps: number[] = [];
+    const pacer = new BatchPacer({
+      pacingMs: 400,
+      nextAllowedAt: 1_350,
+      now: () => clock,
+      sleep: async (ms) => {
+        sleeps.push(ms);
+        clock += ms;
+      },
+    });
+
+    const waitedFirst = await pacer.waitTurn();
+    expect(waitedFirst).toBe(true);
+    expect(sleeps).toEqual([250]);
+    expect(pacer.nextAllowedAt).toBe(1_750);
+
+    clock = 2_000;
+    const waitedSecond = await pacer.waitTurn();
+    expect(waitedSecond).toBe(false);
+    expect(sleeps).toEqual([250]);
+  });
+
+  test("computeBatchPayloadHash changes when message content or sender changes", async () => {
+    const h1 = await computeBatchPayloadHash(
+      [makeMessage("a@acme.io", { html: "<p>v1</p>" })],
+      DEFAULT_BROADCAST_FROM,
+      DEFAULT_BROADCAST_REPLY_TO,
+    );
+    const h2 = await computeBatchPayloadHash(
+      [makeMessage("a@acme.io", { html: "<p>v2</p>" })],
+      DEFAULT_BROADCAST_FROM,
+      DEFAULT_BROADCAST_REPLY_TO,
+    );
+    expect(h1).not.toBe(h2);
   });
 });

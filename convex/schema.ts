@@ -1572,6 +1572,7 @@ export default defineSchema({
   })
     .index("by_userId", ["userId"])
     .index("by_userIdHash", ["userIdHash"])
+    .index("by_verifiedEmail", ["verifiedEmail"])
     .index("by_status_updatedAt", ["status", "updatedAt"]),
 
   webhookEvents: defineTable({
@@ -2582,6 +2583,7 @@ export default defineSchema({
     needsReconciliation: v.optional(v.boolean()),
     activeLeaseId: v.optional(v.string()),
     activeLeaseExpiresAt: v.optional(v.number()),
+    nextAllowedSendAt: v.optional(v.number()),
     createdAt: v.number(),
     updatedAt: v.number(),
   })
@@ -2612,6 +2614,8 @@ export default defineSchema({
     rejectedCount: v.number(),
     recheckSeq: v.optional(v.number()),
     dispatchedAt: v.optional(v.number()),
+    payloadHash: v.optional(v.string()),
+    failedIdempotencyKey: v.optional(v.string()),
     scrubbedAfterDispatch: v.optional(v.boolean()),
     createdAt: v.number(),
     completedAt: v.optional(v.number()),
@@ -2623,12 +2627,14 @@ export default defineSchema({
   batchBroadcastStamps: defineTable({
     campaignId: v.string(),
     normalizedEmail: v.string(),
+    userId: v.optional(v.string()),
     waveId: v.string(),
     runId: v.string(),
     sentAt: v.number(),
   })
     .index("by_campaign_email", ["campaignId", "normalizedEmail"])
     .index("by_normalizedEmail", ["normalizedEmail"])
+    .index("by_userId", ["userId"])
     .index("by_runId", ["runId"]),
 
   // Pre-seeded, document-backed serialization point for `intelHistory.append`.

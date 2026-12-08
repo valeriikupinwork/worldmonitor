@@ -88,7 +88,11 @@ Confirm all five checks on the canary before sending larger waves or cancelling 
   ```bash
   npx convex run --prod broadcast/batchRunner:resumeBatchBroadcast '{"runId": "<runId>", "dryRun": false}'
   ```
-- **Resume after `needs_reconciliation`**: if resume returns `needs_reconciliation:...`, inspect the failed chunk's `idempotencyKey` in Resend Logs first. Pass `"reconciledChunkResolution": "already_sent"` only if Resend accepted the entire chunk, or `"reconciledChunkResolution": "not_sent"` only if Resend never accepted any recipient in the chunk. Leave mixed or unknown outcomes blocked instead of applying either choice to the whole chunk.
+- **Single active wave**: only one batch broadcast wave may run globally across all campaigns at a time so concurrent pacers cannot exceed the `<= 3 req/s` Resend headroom budget. Starting or resuming another wave while one is `queued`, `sending`, or `paused` is rejected.
+- **Resume after `needs_reconciliation`**: if `getBatchBroadcastStatus` reports `needsReconciliation: true` (or resume returns `needs_reconciliation:...`), inspect `failedChunk.idempotencyKey` and `failedChunk.failedIdempotencyKey` (when a bisect sub-slice failed) in Resend Logs first:
+  - Pass `"reconciledChunkResolution": "already_sent"` if Resend accepted every remaining recipient in the failed chunk.
+  - Pass `"reconciledChunkResolution": "not_sent"` if Resend never accepted any remaining recipient in the failed chunk (for example, after a `rejection_circuit_breaker` halt caused by an unverified domain or quota error).
+  - Pass `"reconciledChunkResolution": {"sentEmails": [...], "notSentEmails": [...]}` for mixed outcomes, accounting for every remaining recipient in `failedChunk` with no overlap; `sentEmails` are stamped and `notSentEmails` are requeued under a fresh idempotency key.
 
 ## 5. Downgrading / Cancelling Resend Marketing Broadcasts
 

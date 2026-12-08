@@ -39,6 +39,7 @@ export type BroadcastBatchMessage = {
 export type BroadcastBatchSendOptions = {
   idempotencyKey: string;
   stillWanted?: () => Promise<boolean>;
+  onHttpAttempt?: () => Promise<void>;
 };
 
 export type BroadcastBatchSendOutcome =
@@ -136,6 +137,21 @@ export function buildResendBatchItemPayload(
   return item;
 }
 
+export async function computeBatchPayloadHash(
+  messages: readonly BroadcastBatchMessage[],
+  defaultFrom: string,
+  defaultReplyTo: string,
+): Promise<string> {
+  const payload = messages.map((message) =>
+    buildResendBatchItemPayload(message, defaultFrom, defaultReplyTo),
+  );
+  const bytes = new TextEncoder().encode(JSON.stringify(payload));
+  const digest = await crypto.subtle.digest("SHA-256", bytes);
+  return Array.from(new Uint8Array(digest))
+    .map((b) => b.toString(16).padStart(2, "0"))
+    .join("");
+}
+
 export type ResendBatchTransportOptions = {
   apiKey: string;
   defaultFrom?: string;
@@ -188,13 +204,19 @@ export class ResendBatchTransport implements BroadcastBatchTransport {
       "Idempotency-Key": options.idempotencyKey,
     };
 
-    const doFetch = () =>
-      this.fetchImpl(RESEND_EMAILS_BATCH_URL, {
+    let attempt = 0;
+    const doFetch = async () => {
+      if (attempt > 0 && options.onHttpAttempt) {
+        await options.onHttpAttempt();
+      }
+      attempt++;
+      return await this.fetchImpl(RESEND_EMAILS_BATCH_URL, {
         method: "POST",
         headers,
         body,
         signal: AbortSignal.timeout(this.timeoutMs),
       });
+    };
 
     const res = options.stillWanted
       ? await fetchResendWithRateLimitRetry(doFetch, options.stillWanted)
@@ -232,28 +254,39 @@ export class BatchPacer {
     pacingMs?: number;
     now?: () => number;
     sleep?: (ms: number) => Promise<void>;
+    nextAllowedAt?: number | null;
   }) {
     const requested = options?.pacingMs ?? DEFAULT_BATCH_PACING_MS;
     this.minIntervalMs = Math.max(requested, MIN_BATCH_PACING_MS);
     this.now = options?.now ?? (() => Date.now());
     this.sleep =
       options?.sleep ?? ((ms) => new Promise<void>((resolve) => setTimeout(resolve, ms)));
+    if (options?.nextAllowedAt !== undefined && options.nextAllowedAt !== null) {
+      this.lastCallAt = options.nextAllowedAt - this.minIntervalMs;
+    }
   }
 
   get intervalMs(): number {
     return this.minIntervalMs;
   }
 
-  async waitTurn(): Promise<void> {
+  get nextAllowedAt(): number | null {
+    return this.lastCallAt === null ? null : this.lastCallAt + this.minIntervalMs;
+  }
+
+  async waitTurn(): Promise<boolean> {
     const current = this.now();
+    let waited = false;
     if (this.lastCallAt !== null) {
       const elapsed = current - this.lastCallAt;
       const remaining = this.minIntervalMs - elapsed;
       if (remaining > 0) {
         await this.sleep(remaining);
+        waited = true;
       }
     }
     this.lastCallAt = this.now();
+    return waited;
   }
 }
 
@@ -268,10 +301,14 @@ export type RejectedBatchRecipient = {
   body: string;
 };
 
+export type StillWantedReason = "active" | "stopped" | "lease_lost" | "recipients_changed";
+export type StillWantedOutcome = boolean | StillWantedReason;
+
 export type BisectSendResult = {
   sent: SentBatchRecipient[];
   rejected: RejectedBatchRecipient[];
   withdrawn: boolean;
+  withdrawalReason?: Exclude<StillWantedReason, "active">;
   attempts: number;
 };
 
@@ -279,11 +316,13 @@ export class BatchPartialSendError extends Error {
   readonly causeError: unknown;
   readonly sent: SentBatchRecipient[];
   readonly rejected: RejectedBatchRecipient[];
+  readonly failedIdempotencyKey: string | null;
 
   constructor(
     causeError: unknown,
     sent: SentBatchRecipient[],
     rejected: RejectedBatchRecipient[],
+    failedIdempotencyKey: string | null = null,
   ) {
     const msg = causeError instanceof Error ? causeError.message : String(causeError);
     super(msg);
@@ -291,21 +330,28 @@ export class BatchPartialSendError extends Error {
     this.causeError = causeError;
     this.sent = sent;
     this.rejected = rejected;
+    this.failedIdempotencyKey = failedIdempotencyKey;
   }
 }
 
 export function isRecipientValidationError(body: string): boolean {
   const normalized = body.toLowerCase();
   if (
-    /\b(from|sender|reply_to|reply-to|subject|html|text|headers?|tags?|api[_ ]?key|idempotency|domain is not verified|not verified)\b/.test(
+    /\b(from|sender|reply_to|reply-to|subject|html|text|headers?|tags?|api[_ ]?key|idempotency|domain is not verified|not verified|testing emails?|verify a domain|quota|rate limit|limit exceeded|daily limit|monthly limit|unauthorized|forbidden)\b/.test(
       normalized,
     )
   ) {
     return false;
   }
-  return /\b(to|recipient|recipients|email address|mailbox|invalid.*email|email.*invalid)\b/.test(
+  return /(?:invalid\s+`?to`?(?:\s+field|\[\d+\])?|\bto\[\d+\]|\bthe\s+`?to`?\s+field\b|\binvalid\s+(?:recipient|recipients|email\s+address|email|mailbox)\b|\bmalformed\s+email\b|\brecipients?\s+(?:is|are)\s+invalid\b|\bemail\s+(?:address\s+)?is\s+invalid\b|\bbad\s+recipient\b)/.test(
     normalized,
   );
+}
+
+function normalizeStillWantedOutcome(outcome: StillWantedOutcome): StillWantedReason {
+  if (outcome === true) return "active";
+  if (outcome === false) return "stopped";
+  return outcome;
 }
 
 export async function sendChunkWithBisect(args: {
@@ -313,42 +359,78 @@ export async function sendChunkWithBisect(args: {
   messages: readonly BroadcastBatchMessage[];
   baseIdempotencyKey: string;
   pacer?: BatchPacer;
-  stillWanted?: () => Promise<boolean>;
+  stillWanted?: (slice: readonly BroadcastBatchMessage[]) => Promise<StillWantedOutcome>;
+  onBeforeFirstSend?: (info: {
+    idempotencyKey: string;
+    slice: readonly BroadcastBatchMessage[];
+  }) => Promise<StillWantedOutcome>;
 }): Promise<BisectSendResult> {
-  const { transport, messages, baseIdempotencyKey, pacer, stillWanted } = args;
+  const { transport, messages, baseIdempotencyKey, pacer, stillWanted, onBeforeFirstSend } = args;
   const sent: SentBatchRecipient[] = [];
   const rejected: RejectedBatchRecipient[] = [];
   let withdrawn = false;
+  let withdrawalReason: Exclude<StillWantedReason, "active"> | undefined;
   let attempts = 0;
+
+  async function checkStillWanted(
+    slice: readonly BroadcastBatchMessage[],
+  ): Promise<StillWantedReason> {
+    if (!stillWanted) return "active";
+    const reason = normalizeStillWantedOutcome(await stillWanted(slice));
+    if (reason !== "active") {
+      withdrawalReason = reason;
+    }
+    return reason;
+  }
 
   async function sendRange(start: number, end: number, isRoot: boolean): Promise<void> {
     if (withdrawn || start > end) return;
-    if (stillWanted && !(await stillWanted())) {
+    const slice = messages.slice(start, end + 1);
+    if ((await checkStillWanted(slice)) !== "active") {
       withdrawn = true;
       return;
     }
 
-    const slice = messages.slice(start, end + 1);
     const idempotencyKey = isRoot
       ? baseIdempotencyKey
       : buildBisectIdempotencyKey(baseIdempotencyKey, start, end);
 
     if (pacer) {
-      await pacer.waitTurn();
-      if (stillWanted && !(await stillWanted())) {
+      const waited = await pacer.waitTurn();
+      if (waited && (await checkStillWanted(slice)) !== "active") {
         withdrawn = true;
         return;
       }
     }
+
+    if (isRoot && onBeforeFirstSend) {
+      const beforeReason = normalizeStillWantedOutcome(
+        await onBeforeFirstSend({ idempotencyKey, slice }),
+      );
+      if (beforeReason !== "active") {
+        withdrawn = true;
+        withdrawalReason = beforeReason;
+        return;
+      }
+    }
+
     attempts++;
 
     try {
       const outcome = await transport.sendBatch(slice, {
         idempotencyKey,
-        stillWanted,
+        stillWanted: stillWanted
+          ? async () => (await checkStillWanted(slice)) === "active"
+          : undefined,
+        onHttpAttempt: pacer
+          ? async () => {
+              await pacer.waitTurn();
+            }
+          : undefined,
       });
       if (outcome.status === "withdrawn") {
         withdrawn = true;
+        withdrawalReason ??= "stopped";
         return;
       }
       for (let i = 0; i < slice.length; i++) {
@@ -377,7 +459,7 @@ export async function sendChunkWithBisect(args: {
         return;
       }
       if (sent.length > 0 || rejected.length > 0) {
-        throw new BatchPartialSendError(err, sent, rejected);
+        throw new BatchPartialSendError(err, sent, rejected, idempotencyKey);
       }
       throw err;
     }
@@ -389,11 +471,11 @@ export async function sendChunkWithBisect(args: {
     } catch (err) {
       if (err instanceof BatchPartialSendError) throw err;
       if (sent.length > 0 || rejected.length > 0) {
-        throw new BatchPartialSendError(err, sent, rejected);
+        throw new BatchPartialSendError(err, sent, rejected, baseIdempotencyKey);
       }
       throw err;
     }
   }
 
-  return { sent, rejected, withdrawn, attempts };
+  return { sent, rejected, withdrawn, ...(withdrawalReason ? { withdrawalReason } : {}), attempts };
 }

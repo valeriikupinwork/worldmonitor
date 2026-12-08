@@ -699,34 +699,77 @@ async function anonymizeBilling(
   };
 }
 
-async function eraseEmailKeyed(
-  ctx: MutationCtx,
-  deletion: DeletionDoc,
-  budget: number,
-): Promise<{ writes: number; done: boolean }> {
-  let writes = 0;
+const BATCH_BROADCAST_CHUNK_SCAN_LIMIT = 500;
 
-  // Strip recipients directly linked by deletion.userId from pending or failed
-  // (awaiting reconciliation) batch broadcast chunks regardless of verifiedEmail.
+async function scrubBatchBroadcastChunks(
+  ctx: MutationCtx,
+  userId: string,
+  email: string | undefined,
+  budget: number,
+): Promise<{ writes: number; hitBudget: boolean }> {
+  let writes = 0;
   for (const chunkStatus of ["pending", "failed"] as const) {
-    const chunksByUser = await ctx.db
+    if (writes >= budget) return { writes, hitBudget: true };
+    const chunks = await ctx.db
       .query("batchBroadcastChunks")
       .withIndex("by_status", (q) => q.eq("status", chunkStatus))
-      .collect();
-    for (const chunk of chunksByUser) {
-      const filtered = chunk.recipients.filter((r) => r.targetId !== deletion.userId);
+      .take(BATCH_BROADCAST_CHUNK_SCAN_LIMIT);
+    for (const chunk of chunks) {
+      const filtered = chunk.recipients.filter(
+        (r) => r.targetId !== userId && (!email || r.normalizedEmail !== email),
+      );
       if (filtered.length !== chunk.recipients.length) {
         await ctx.db.patch(chunk._id, {
           recipients: filtered,
           ...(chunk.dispatchedAt !== undefined ? { scrubbedAfterDispatch: true } : {}),
         });
         writes += 1;
-        if (writes >= budget) return { writes, done: false };
+        if (writes >= budget) return { writes, hitBudget: true };
       }
     }
   }
+  return { writes, hitBudget: false };
+}
 
+async function eraseEmailKeyed(
+  ctx: MutationCtx,
+  deletion: DeletionDoc,
+  budget: number,
+): Promise<{ writes: number; done: boolean }> {
+  let writes = 0;
   const email = deletion.verifiedEmail;
+
+  // Erase user-targeted batch broadcast stamps by userId regardless of verifiedEmail
+  // so Clerk-webhook deletions (which lack verifiedEmail) never retain email PII.
+  const userBatchStamps = await ctx.db
+    .query("batchBroadcastStamps")
+    .withIndex("by_userId", (q) => q.eq("userId", deletion.userId))
+    .take(budget - writes);
+  for (const row of userBatchStamps) {
+    await ctx.db.delete(row._id);
+    writes += 1;
+    if (writes >= budget) return { writes, done: false };
+  }
+
+  // Strip recipients linked by deletion.userId or verifiedEmail from pending/failed
+  // (awaiting reconciliation) batch broadcast chunks in a single bounded pass.
+  const scrubbed = await scrubBatchBroadcastChunks(
+    ctx,
+    deletion.userId,
+    email,
+    budget - writes,
+  );
+  writes += scrubbed.writes;
+  if (scrubbed.hitBudget) return { writes, done: false };
+
+  const leftoverUserStamps = await ctx.db
+    .query("batchBroadcastStamps")
+    .withIndex("by_userId", (q) => q.eq("userId", deletion.userId))
+    .take(1);
+  if (leftoverUserStamps.length > 0) {
+    return { writes, done: false };
+  }
+
   if (!email) {
     // No verified proof of this subject's address was captured before Clerk
     // removed the user — the webhook path never has one. Matching waitlist and
@@ -804,26 +847,6 @@ async function eraseEmailKeyed(
     await ctx.db.delete(row._id);
     writes += 1;
     if (writes >= budget) return { writes, done: false };
-  }
-
-  // Pending or failed (awaiting reconciliation) batch broadcast chunks hold
-  // temporary recipient lists; completed chunks clear `recipients: []`.
-  for (const chunkStatus of ["pending", "failed"] as const) {
-    const chunksByEmail = await ctx.db
-      .query("batchBroadcastChunks")
-      .withIndex("by_status", (q) => q.eq("status", chunkStatus))
-      .collect();
-    for (const chunk of chunksByEmail) {
-      const filtered = chunk.recipients.filter((r) => r.normalizedEmail !== email);
-      if (filtered.length !== chunk.recipients.length) {
-        await ctx.db.patch(chunk._id, {
-          recipients: filtered,
-          ...(chunk.dispatchedAt !== undefined ? { scrubbedAfterDispatch: true } : {}),
-        });
-        writes += 1;
-        if (writes >= budget) return { writes, done: false };
-      }
-    }
   }
 
   const leftoverReg = await ctx.db

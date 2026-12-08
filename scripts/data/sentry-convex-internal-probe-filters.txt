@@ -119,6 +119,7 @@
 *Could not find public function for 'broadcast/blackFriday:stopBlackFriday'*
 *Could not find public function for 'broadcast/metrics:_countBroadcastEventsPage'*
 *Could not find public function for 'broadcast/metrics:getBroadcastStats'*
+*Could not find public function for 'broadcast/metrics:getKillGateStats'*
 *Could not find public function for 'broadcast/metrics:recordBroadcastEvent'*
 *Could not find public function for 'broadcast/rampRunner:_claimTierForRun'*
 *Could not find public function for 'broadcast/rampRunner:_loadConfigForRunner'*
