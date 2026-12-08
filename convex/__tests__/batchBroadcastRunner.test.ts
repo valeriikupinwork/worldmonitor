@@ -869,4 +869,48 @@ describe("batchBroadcastRunner", () => {
     );
     expect(chunks[0]!.recipients).toEqual([]);
   });
+
+  it("does not falsely kill a healthy wave when a single early bounce arrives before email.delivered webhooks", async () => {
+    const t = convexTest(schema, modules);
+    const { transport, calls } = createRecordingTransport();
+    restoreTransport = setBatchTransportForTests(() => transport);
+
+    await t.run(async (ctx) => {
+      const now = Date.now();
+      for (let i = 0; i < 60; i++) {
+        await ctx.db.insert("registrations", {
+          email: `healthy${i}@realdomain.com`,
+          normalizedEmail: `healthy${i}@realdomain.com`,
+          source: "waitlist",
+          registeredAt: now,
+        });
+      }
+      // 1 early bounce with 0 delivered out of 30 already sent => 1/30 = 3.33% < 4%.
+      await ctx.db.insert("broadcastEvents", {
+        broadcastId: "wave_early_bounce_ok",
+        eventType: "email.bounced",
+        occurredAt: now,
+        webhookEventId: "evt_early_b1",
+      });
+    });
+
+    const res = await t.action(internal.broadcast.batchRunner.startBatchBroadcast, {
+      campaignId: "early_bounce_campaign",
+      waveId: "wave_early_bounce_ok",
+      source: "registrations",
+      subject: "Early Bounce Test",
+      htmlTemplate: HTML_TEMPLATE,
+      textTemplate: TEXT_TEMPLATE,
+      physicalAddress: PHYSICAL_ADDRESS,
+      chunkSize: 30,
+      killGateCheckIntervalChunks: 1,
+      dryRun: false,
+    });
+
+    expect(res.dryRun).toBe(false);
+    if (!res.dryRun) {
+      expect(res.status).toBe("completed");
+    }
+    expect(calls).toHaveLength(2);
+  });
 });

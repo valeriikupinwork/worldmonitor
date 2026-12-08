@@ -535,6 +535,7 @@ export const _prepareOrLoadNextChunk = internalMutation({
             bounceKillThreshold: run.bounceKillThreshold,
             complaintKillThreshold: run.complaintKillThreshold,
             chunksProcessed: run.chunksProcessed,
+            sentCount: run.sentCount,
           },
         };
       }
@@ -566,6 +567,7 @@ export const _prepareOrLoadNextChunk = internalMutation({
           bounceKillThreshold: run.bounceKillThreshold,
           complaintKillThreshold: run.complaintKillThreshold,
           chunksProcessed: run.chunksProcessed,
+          sentCount: run.sentCount,
         },
       };
     }
@@ -715,6 +717,7 @@ export const _prepareOrLoadNextChunk = internalMutation({
         bounceKillThreshold: run.bounceKillThreshold,
         complaintKillThreshold: run.complaintKillThreshold,
         chunksProcessed: run.chunksProcessed,
+        sentCount: run.sentCount,
       },
     };
   },
@@ -1019,6 +1022,7 @@ async function checkMidWaveKillGate(
   ctx: ActionCtx,
   args: {
     waveId: string;
+    sentCount: number;
     bounceKillThreshold: number;
     complaintKillThreshold: number;
   },
@@ -1028,8 +1032,16 @@ async function checkMidWaveKillGate(
   });
   const bouncedCount = stats.counts["email.bounced"] ?? 0;
   const complainedCount = stats.counts["email.complained"] ?? 0;
+  // When no email.delivered webhooks have landed yet, bound the rate by total
+  // emails already sent so a single early bounce cannot falsely kill a healthy
+  // wave, while an all-bounce wave still trips once bounces exceed the threshold.
+  const fallbackDenominator = Math.max(args.sentCount, bouncedCount);
   const effectiveBounceRate =
-    stats.bounceRate !== null ? stats.bounceRate : bouncedCount > 0 ? 1 : null;
+    stats.bounceRate !== null
+      ? stats.bounceRate
+      : bouncedCount > 0 && fallbackDenominator > 0
+        ? bouncedCount / fallbackDenominator
+        : null;
   if (effectiveBounceRate !== null && effectiveBounceRate > args.bounceKillThreshold) {
     return {
       tripped: true,
@@ -1037,7 +1049,11 @@ async function checkMidWaveKillGate(
     };
   }
   const effectiveComplaintRate =
-    stats.complaintRate !== null ? stats.complaintRate : complainedCount > 0 ? 1 : null;
+    stats.complaintRate !== null
+      ? stats.complaintRate
+      : complainedCount > 0 && args.sentCount > 0
+        ? complainedCount / args.sentCount
+        : null;
   if (effectiveComplaintRate !== null && effectiveComplaintRate > args.complaintKillThreshold) {
     return {
       tripped: true,
@@ -1134,6 +1150,7 @@ async function runChunkLoop(
     if (shouldCheckKillGate) {
       const gate = await checkMidWaveKillGate(ctx, {
         waveId: runSnapshot.waveId,
+        sentCount: runSnapshot.sentCount,
         bounceKillThreshold: runSnapshot.bounceKillThreshold,
         complaintKillThreshold: runSnapshot.complaintKillThreshold,
       });
