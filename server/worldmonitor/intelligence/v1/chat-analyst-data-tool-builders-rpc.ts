@@ -247,8 +247,11 @@ function goldPositioningLine(cot: unknown): string | null {
 }
 
 export function buildGoldMarket(extended: unknown, reserves: unknown, etf: unknown, cot: unknown, input: DatasetBuildInput): string | null {
-  const lines = [goldPriceLine(extended), ...goldReserveLines(reserves), goldEtfLine(etf), goldPositioningLine(cot)].filter((line): line is string => line !== null);
+  const reserveLines = goldReserveLines(reserves);
+  const lines = [goldPriceLine(extended), ...reserveLines, goldEtfLine(etf), goldPositioningLine(cot)].filter((line): line is string => line !== null);
   if (lines.length === 0) return null;
+  // The reserve line says the snapshot holds no purchases. Without it, answers read central-bank selling into the fund and the price.
+  if (reserveLines.length === 0) lines.push('The price, the fund\'s holdings and the futures positions are other investors\' moves. They do not show central-bank buying or selling.');
   return [`Gold: futures price, central-bank reserves, the largest gold fund's holdings and futures positioning. ${snapshotLine(input.fetchedAt)}`.trim(), ...lines].join('\n');
 }
 
