@@ -168,6 +168,13 @@ describe('the twelve tools #12114 adds to the router table', () => {
     }
   });
 
+  it('are listed before get_temporal_anomalies, which stays last', () => {
+    // Measured on the battery: with the twelve listed after it, the routing model added the anomalies tool to
+    // "Are there more US tankers and AWACS in the air than usual?" in 8 of 8 runs. Listed last, 0 of 8.
+    // Route that question again before listing a tool after it.
+    assert.equal(ANALYST_DATA_TOOLS.at(-1)?.tool, 'get_temporal_anomalies');
+  });
+
   it('a block that reads one key per country or chokepoint asks only for the ones the question names', () => {
     const keys = (tool: string, question: string) => blockOf(tool).keys(NOW, source(question)).flat();
     assert.deepEqual(keys('get_tariff_averages', 'What tariff does the US charge on imports from China?'), ['trade:tariffs:v2:index', 'trade:tariffs:v2:840', 'trade:tariffs:v2:156']);

@@ -2033,7 +2033,7 @@ export function buildKeywordSpikes(payload: unknown, input: DatasetBuildInput): 
   const baseline = num(result.baseline_hours);
   const lines = [
     `Words and names in far more news headlines than usual: stories of the last ${num(result.window_hours) ?? KEYWORD_SPIKE_WINDOW_HOURS} hours against${baseline !== null && baseline > 0 ? ` the ${baseline.toFixed(0)} hours before` : ' the hours before'}, over ${int(num(result.story_count) ?? 0)} stories from World Monitor's English-language news feeds.${Number.isFinite(made) ? ` Worked out ${utcMinute(made)}.` : ''}`,
-    `A term is listed when at least ${DEFAULT_MIN_SPIKE_COUNT} stories carry it and that is well above its usual rate. These count news stories, not searches or social posts, and a term rising is not a judgement that the story matters.`,
+    `A term is listed when at least ${DEFAULT_MIN_SPIKE_COUNT} stories carry it and that is well above its usual rate, or it was in no story of the hours before. These count news stories, not searches or social posts, and a term rising is not a judgement that the story matters.`,
   ];
   if (clean(result.note, 80)) lines.push('Some stories could not be read, so terms may be missing from this list.');
   if (spikes.length === 0) {
@@ -2050,7 +2050,9 @@ export function buildKeywordSpikes(payload: unknown, input: DatasetBuildInput): 
   const figures = (s: Row) => {
     const rate = num(s.multiplier);
     const publishers = num(s.uniqueSources);
-    return `${plural(num(s.count)!, 'story', 'stories')}${rate !== null ? `, ${rate.toFixed(1)} times its usual rate` : ''}${publishers !== null ? `, ${plural(publishers, 'publisher')}` : ''}`;
+    // The reader gives a rate of 0 for a term that no earlier story carried. "0.0 times its usual rate" was read as a term that is not up.
+    const against = rate === null ? '' : rate > 0 ? `, ${rate.toFixed(1)} times its usual rate` : `, none in the ${baseline !== null && baseline > 0 ? `${baseline.toFixed(0)} ` : ''}hours before`;
+    return `${plural(num(s.count)!, 'story', 'stories')}${against}${publishers !== null ? `, ${plural(publishers, 'publisher')}` : ''}`;
   };
   const withHeadline = (s: Row) => {
     // Without the takedown list no headline is shown: one an operator removed must not come back here.
@@ -2346,11 +2348,6 @@ export const ANALYST_DATA_TOOLS: readonly AnalystDataTool[] = [
     datasets: { readings: RADIATION },
   },
   {
-    tool: 'get_temporal_anomalies',
-    catalog: 'Whether worldwide activity is unusual against its normal baseline right now: news volume, military flights, vessel counts, vessel tracking gaps, fire detections',
-    datasets: { anomalies: TEMPORAL_ANOMALIES },
-  },
-  {
     tool: 'get_food_stocks',
     catalog: 'World grain and oilseed stocks from USDA estimates: ending stocks, stocks-to-use, production and consumption of wheat, corn, rice, soybeans, barley and palm oil. World totals only',
     datasets: { world_balance: FOOD_STOCKS },
@@ -2409,6 +2406,14 @@ export const ANALYST_DATA_TOOLS: readonly AnalystDataTool[] = [
     tool: 'compute_energy_shock',
     catalog: 'What-if scenario: how a closure of Hormuz, Malacca, Suez or Bab el-Mandeb would hit one named country\'s oil, fuel and gas supply, and how long its stocks would last',
     datasets: { scenario: ENERGY_SHOCK },
+  },
+  // Kept last. With twelve tools listed after it, the routing model added it to "Are there more US tankers and AWACS
+  // in the air than usual?" in 8 of 8 runs and once picked it alone, and its worldwide flight count was then given as
+  // the answer. Listed last, as it was before those twelve, that question picks military posture alone.
+  {
+    tool: 'get_temporal_anomalies',
+    catalog: 'Whether worldwide activity is unusual against its normal baseline right now: news volume, military flights, vessel counts, vessel tracking gaps, fire detections',
+    datasets: { anomalies: TEMPORAL_ANOMALIES },
   },
 ];
 
