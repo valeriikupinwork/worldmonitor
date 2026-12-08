@@ -337,6 +337,18 @@ export const _createBatchRun = internalMutation({
         );
       }
     }
+    const failedRuns = await ctx.db
+      .query("batchBroadcastRuns")
+      .withIndex("by_campaign_status", (q) =>
+        q.eq("campaignId", args.campaignId).eq("status", "failed"),
+      )
+      .collect();
+    const unreconciledRun = failedRuns.find((r) => r.needsReconciliation === true);
+    if (unreconciledRun) {
+      throw new Error(
+        `[batchRunner] campaign ${args.campaignId} has an unreconciled failed run (${unreconciledRun.runId}); reconcile it before starting a new wave`,
+      );
+    }
     const now = Date.now();
     const { leaseId, ...runFields } = args;
     await ctx.db.insert("batchBroadcastRuns", {
@@ -784,6 +796,7 @@ export const _completeBatchChunk = internalMutation({
     sentEmails: v.array(v.string()),
     rejectedEmails: v.array(v.string()),
     withdrawn: v.boolean(),
+    failureError: v.optional(v.string()),
   },
   handler: async (ctx, args) => {
     const run = await ctx.db
@@ -872,6 +885,29 @@ export const _completeBatchChunk = internalMutation({
     );
     const totalChunkSent = chunk.sentCount + args.sentEmails.length;
     const totalChunkRejected = chunk.rejectedCount + args.rejectedEmails.length;
+
+    if (args.failureError !== undefined) {
+      await ctx.db.patch(args.chunkDocId, {
+        status: remainingRecipients.length > 0 ? "failed" : "sent",
+        recipients: remainingRecipients,
+        sentCount: totalChunkSent,
+        rejectedCount: totalChunkRejected,
+        completedAt: now,
+      });
+      await ctx.db.patch(run._id, {
+        status: "failed",
+        needsReconciliation: remainingRecipients.length > 0 ? true : undefined,
+        lastError: args.failureError,
+        sentCount: run.sentCount + args.sentEmails.length,
+        rejectedCount: run.rejectedCount + args.rejectedEmails.length,
+        chunksProcessed:
+          remainingRecipients.length === 0 ? run.chunksProcessed + 1 : run.chunksProcessed,
+        activeLeaseId: undefined,
+        activeLeaseExpiresAt: undefined,
+        updatedAt: now,
+      });
+      return;
+    }
 
     if (args.withdrawn && remainingRecipients.length > 0) {
       const nextRecheckSeq = (chunk.recheckSeq ?? 0) + 1;
@@ -1357,6 +1393,7 @@ async function runChunkLoop(
         return { status: "stopped", chunksSentThisInvocation, scheduledContinuation: false };
       }
     } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
       if (
         err instanceof BatchPartialSendError &&
         (err.sent.length > 0 || err.rejected.length > 0)
@@ -1367,14 +1404,15 @@ async function runChunkLoop(
           chunkDocId: next.chunkDocId,
           sentEmails: err.sent.map((entry) => entry.email),
           rejectedEmails: err.rejected.map((entry) => entry.email),
-          withdrawn: true,
+          withdrawn: false,
+          failureError: message,
+        });
+      } else {
+        await ctx.runMutation(internal.broadcast.batchRunner._markRunFailed, {
+          runId,
+          error: message,
         });
       }
-      const message = err instanceof Error ? err.message : String(err);
-      await ctx.runMutation(internal.broadcast.batchRunner._markRunFailed, {
-        runId,
-        error: message,
-      });
       throw err;
     }
   }

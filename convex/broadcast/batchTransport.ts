@@ -384,7 +384,15 @@ export async function sendChunkWithBisect(args: {
   }
 
   if (messages.length > 0) {
-    await sendRange(0, messages.length - 1, true);
+    try {
+      await sendRange(0, messages.length - 1, true);
+    } catch (err) {
+      if (err instanceof BatchPartialSendError) throw err;
+      if (sent.length > 0 || rejected.length > 0) {
+        throw new BatchPartialSendError(err, sent, rejected);
+      }
+      throw err;
+    }
   }
 
   return { sent, rejected, withdrawn, attempts };
