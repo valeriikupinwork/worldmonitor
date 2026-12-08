@@ -14,14 +14,16 @@ Marketing broadcasts default to `WorldMonitor <news@mail.worldmonitor.app>` (ove
 3. Click **Verify DNS Records** in Resend and confirm status is **Verified** (usually under 5 minutes on Cloudflare).
 4. Confirm Convex production environment variables are set:
    - `RESEND_API_KEY`
+   - `RESEND_WEBHOOK_SECRET` (matching the Resend webhook signing secret for `/resend-webhook`)
    - `EMAIL_UNSUBSCRIBE_SECRET`
    - `CONVEX_SITE_URL` (`https://...`)
    - Optional: `BROADCAST_FROM_EMAIL` (defaults to `WorldMonitor <news@mail.worldmonitor.app>`)
-5. Confirm Resend webhook delivery to `/resend-webhook` is enabled for `email.delivered`, `email.bounced`, `email.complained`, `email.opened`, `email.clicked`, `email.delivery_delayed`, `email.suppressed`, and `email.failed`.
+5. Confirm Resend webhook delivery to `/resend-webhook` is enabled for `email.delivered`, `email.bounced`, `email.complained`, `email.opened`, `email.clicked`, `email.delivery_delayed`, `email.suppressed`, and `email.failed`, and verify a signed test event lands in `broadcastEvents` before relying on the mid-wave kill gate.
+6. Before the first live canary, complete a one-time import of existing Resend Marketing opt-outs into Convex `emailSuppressions` (`reason: "unsubscribe"`) and verify a previously unsubscribed address is excluded by dry-run.
 
 ## 2. Dry-Run Preview (Default Mode)
 
-Both `startBatchBroadcast` and `resumeBatchBroadcast` default to `dryRun: true`. Dry-run counts eligible/skipped recipients and validates templates without calling Resend or writing any Convex rows.
+Both `startBatchBroadcast` and `resumeBatchBroadcast` default to `dryRun: true` and perform zero external Resend calls and zero Convex writes. Dry-run `startBatchBroadcast` scans the audience and validates the supplied templates; dry-run `resumeBatchBroadcast` returns the stored run status and counters without revalidating templates or recalculating remaining eligible recipients.
 
 ```bash
 npx convex run --prod broadcast/batchRunner:startBatchBroadcast '{
@@ -52,8 +54,8 @@ npx convex run --prod broadcast/batchRunner:startBatchBroadcast '{
   "waveId": "q2_2026_canary",
   "source": "registrations",
   "subject": "WorldMonitor Q2 Update",
-  "htmlTemplate": "...",
-  "textTemplate": "...",
+  "htmlTemplate": "<p>...</p><p><a href=\"{{UNSUBSCRIBE_URL}}\">Unsubscribe</a></p><p>WorldMonitor Inc., 548 Market St, San Francisco, CA 94104</p>",
+  "textTemplate": "...\nUnsubscribe: {{UNSUBSCRIBE_URL}}\nWorldMonitor Inc., 548 Market St, San Francisco, CA 94104",
   "physicalAddress": "WorldMonitor Inc., 548 Market St, San Francisco, CA 94104",
   "maxRecipients": 250,
   "dryRun": false
@@ -91,6 +93,6 @@ Confirm all five checks on the canary before sending larger waves or cancelling 
 
 Once canary verification passes:
 
-1. Confirm no legacy `waveRuns` campaigns are still in-flight (`broadcast/waveRuns` remains available for historical queries only).
+1. Pause the legacy daily ramp first so the cron (`runDailyRamp`) cannot schedule new `waveRuns.pickWaveAction` jobs, then confirm no legacy `waveRuns` campaigns are still in-flight (`broadcast/waveRuns` remains available for historical queries only).
 2. In Resend Dashboard -> **Billing**, cancel the **Marketing / Broadcasts** `$450/mo` add-on (keeping the Transactional plan at Scale 100k `$90/mo` or 200k `$160/mo` depending on monthly volume).
 3. Verify transactional sends and the next batch wave continue uninterrupted on the transactional plan.

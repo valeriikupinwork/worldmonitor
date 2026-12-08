@@ -275,6 +275,25 @@ export type BisectSendResult = {
   attempts: number;
 };
 
+export class BatchPartialSendError extends Error {
+  readonly causeError: unknown;
+  readonly sent: SentBatchRecipient[];
+  readonly rejected: RejectedBatchRecipient[];
+
+  constructor(
+    causeError: unknown,
+    sent: SentBatchRecipient[],
+    rejected: RejectedBatchRecipient[],
+  ) {
+    const msg = causeError instanceof Error ? causeError.message : String(causeError);
+    super(msg);
+    this.name = "BatchPartialSendError";
+    this.causeError = causeError;
+    this.sent = sent;
+    this.rejected = rejected;
+  }
+}
+
 export function isRecipientValidationError(body: string): boolean {
   const normalized = body.toLowerCase();
   if (
@@ -316,6 +335,10 @@ export async function sendChunkWithBisect(args: {
 
     if (pacer) {
       await pacer.waitTurn();
+      if (stillWanted && !(await stillWanted())) {
+        withdrawn = true;
+        return;
+      }
     }
     attempts++;
 
@@ -352,6 +375,9 @@ export async function sendChunkWithBisect(args: {
         await sendRange(start, mid, false);
         await sendRange(mid + 1, end, false);
         return;
+      }
+      if (sent.length > 0 || rejected.length > 0) {
+        throw new BatchPartialSendError(err, sent, rejected);
       }
       throw err;
     }

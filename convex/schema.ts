@@ -2579,6 +2579,7 @@ export default defineSchema({
     chunksProcessed: v.number(),
     killGateReason: v.optional(v.string()),
     lastError: v.optional(v.string()),
+    needsReconciliation: v.optional(v.boolean()),
     activeLeaseId: v.optional(v.string()),
     activeLeaseExpiresAt: v.optional(v.number()),
     createdAt: v.number(),
@@ -2611,6 +2612,7 @@ export default defineSchema({
     rejectedCount: v.number(),
     recheckSeq: v.optional(v.number()),
     dispatchedAt: v.optional(v.number()),
+    scrubbedAfterDispatch: v.optional(v.boolean()),
     createdAt: v.number(),
     completedAt: v.optional(v.number()),
   })

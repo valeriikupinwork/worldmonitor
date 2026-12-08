@@ -16,6 +16,7 @@ import {
 } from "../lib/emailUnsubscribe";
 import {
   BatchPacer,
+  BatchPartialSendError,
   DEFAULT_BATCH_PACING_MS,
   DEFAULT_BROADCAST_REPLY_TO,
   MIN_BATCH_PACING_MS,
@@ -38,6 +39,7 @@ const SOURCE_PAGE_SIZE = 200;
 const MAX_SCAN_PAGES_PER_MUTATION = 5;
 const DEFAULT_MAX_CHUNKS_PER_INVOCATION = 50;
 const LEASE_TTL_MS = 15 * 60_000;
+const RESEND_IDEMPOTENCY_TTL_MS = 24 * 60 * 60_000;
 
 function makeLeaseId(): string {
   return `lease-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
@@ -244,18 +246,6 @@ export const _scanDryRunPage = internalQuery({
     const seenEmails: string[] = [];
 
     for (const row of page.rows) {
-      if (args.remainingCap !== undefined && eligible >= args.remainingCap) {
-        return {
-          eligible,
-          skippedInvalid,
-          skippedSuppressed,
-          skippedDeleting,
-          skippedDuplicate,
-          seenEmails,
-          isDone: true,
-          continueCursor: page.continueCursor,
-        };
-      }
       const validated = validateBroadcastEmail(row.rawEmail);
       if (!validated.ok) {
         skippedInvalid++;
@@ -382,12 +372,21 @@ export const _markChunkDispatched = internalMutation({
       .query("batchBroadcastRuns")
       .withIndex("by_runId", (q) => q.eq("runId", runId))
       .first();
-    if (!run || run.activeLeaseId !== leaseId || run.stopRequested) {
-      return { ok: false as const };
+    if (!run || run.activeLeaseId !== leaseId) {
+      return { ok: false as const, reason: "lease_lost" as const };
+    }
+    if (run.stopRequested || run.status === "stopped") {
+      await ctx.db.patch(run._id, {
+        status: "stopped",
+        activeLeaseId: undefined,
+        activeLeaseExpiresAt: undefined,
+        updatedAt: Date.now(),
+      });
+      return { ok: false as const, reason: "stopped" as const };
     }
     const chunk = await ctx.db.get(chunkDocId);
     if (!chunk || chunk.status !== "pending") {
-      return { ok: false as const };
+      return { ok: false as const, reason: "stopped" as const };
     }
     if (chunk.dispatchedAt === undefined) {
       await ctx.db.patch(chunkDocId, { dispatchedAt: Date.now() });
@@ -468,30 +467,43 @@ export const _prepareOrLoadNextChunk = internalMutation({
         filtered.push(recipient);
       }
 
-      if (newlySuppressed > 0 || newlyDeleting > 0 || newlyDuplicate > 0) {
-        // If this chunk was already dispatched to Resend before an unknown crash,
-        // changing the idempotency key would cause Resend to email remaining
-        // recipients a second time. Halt safely for operator verification.
-        if (pendingChunk.dispatchedAt !== undefined) {
-          const reason = `ambiguous_chunk_with_opt_out: chunk ${pendingChunk.chunkIndex} was already dispatched before recipients changed; verify in Resend before resuming`;
-          await ctx.db.patch(pendingChunk._id, {
-            status: "failed",
-            recipients: [],
-            completedAt: now,
-          });
-          await ctx.db.patch(run._id, {
-            status: "failed",
-            lastError: reason,
-            activeLeaseId: undefined,
-            activeLeaseExpiresAt: undefined,
-            skippedSuppressedCount: run.skippedSuppressedCount + newlySuppressed,
-            skippedDeletingCount: run.skippedDeletingCount + newlyDeleting,
-            skippedDuplicateCount: run.skippedDuplicateCount + newlyDuplicate,
-            updatedAt: now,
-          });
-          return { action: "terminal" as const, status: "failed" as const };
-        }
+      const dispatchExpired =
+        pendingChunk.dispatchedAt !== undefined &&
+        now - pendingChunk.dispatchedAt >= RESEND_IDEMPOTENCY_TTL_MS;
+      const recipientsChanged =
+        newlySuppressed > 0 ||
+        newlyDeleting > 0 ||
+        newlyDuplicate > 0 ||
+        pendingChunk.scrubbedAfterDispatch === true;
 
+      if (pendingChunk.dispatchedAt !== undefined && (recipientsChanged || dispatchExpired)) {
+        // Chunk was already dispatched to Resend before an unknown crash, and
+        // either its recipients changed or Resend's 24h idempotency window
+        // expired. Halt and require explicit operator reconciliation before
+        // resuming so we never double-send or silently skip recipients.
+        const reason = dispatchExpired
+          ? `ambiguous_chunk_idempotency_expired: chunk ${pendingChunk.chunkIndex} dispatched >24h ago; reconcile in Resend before resuming`
+          : `ambiguous_chunk_with_opt_out: chunk ${pendingChunk.chunkIndex} was already dispatched before recipients changed; reconcile in Resend before resuming`;
+        await ctx.db.patch(pendingChunk._id, {
+          status: "failed",
+          recipients: [],
+          completedAt: now,
+        });
+        await ctx.db.patch(run._id, {
+          status: "failed",
+          needsReconciliation: true,
+          lastError: reason,
+          activeLeaseId: undefined,
+          activeLeaseExpiresAt: undefined,
+          skippedSuppressedCount: run.skippedSuppressedCount + newlySuppressed,
+          skippedDeletingCount: run.skippedDeletingCount + newlyDeleting,
+          skippedDuplicateCount: run.skippedDuplicateCount + newlyDuplicate,
+          updatedAt: now,
+        });
+        return { action: "terminal" as const, status: "failed" as const };
+      }
+
+      if (newlySuppressed > 0 || newlyDeleting > 0 || newlyDuplicate > 0) {
         const nextRecheckSeq = (pendingChunk.recheckSeq ?? 0) + 1;
         const baseKey = buildChunkIdempotencyKey(runId, pendingChunk.chunkIndex);
         const derivedKey = `${baseKey}:r${nextRecheckSeq}`;
@@ -783,10 +795,26 @@ export const _completeBatchChunk = internalMutation({
     if (!chunk || chunk.status !== "pending") return;
     const now = Date.now();
 
+    const activeRecipientByEmail = new Map(
+      chunk.recipients.map((r) => [r.normalizedEmail, r]),
+    );
     const handled = new Set<string>();
     for (const email of args.sentEmails) {
       const normalizedEmail = email.trim().toLowerCase();
       handled.add(normalizedEmail);
+      // Do not recreate stamps for recipients erased while the batch POST was in flight.
+      const currentRecipient = activeRecipientByEmail.get(normalizedEmail);
+      if (!currentRecipient) continue;
+      if (
+        await isRecipientAccountDeleting(
+          ctx,
+          currentRecipient.targetType,
+          currentRecipient.targetId,
+          normalizedEmail,
+        )
+      ) {
+        continue;
+      }
       const existingStamp = await ctx.db
         .query("batchBroadcastStamps")
         .withIndex("by_campaign_email", (q) =>
@@ -807,6 +835,18 @@ export const _completeBatchChunk = internalMutation({
     for (const email of args.rejectedEmails) {
       const normalizedEmail = email.trim().toLowerCase();
       handled.add(normalizedEmail);
+      const currentRecipient = activeRecipientByEmail.get(normalizedEmail);
+      if (!currentRecipient) continue;
+      if (
+        await isRecipientAccountDeleting(
+          ctx,
+          currentRecipient.targetType,
+          currentRecipient.targetId,
+          normalizedEmail,
+        )
+      ) {
+        continue;
+      }
       const existing = await ctx.db
         .query("emailSuppressions")
         .withIndex("by_normalized_email", (q) => q.eq("normalizedEmail", normalizedEmail))
@@ -934,6 +974,27 @@ export const _prepareResumeRun = internalMutation({
         resumable: false as const,
         reason: `killed:${run.killGateReason ?? "kill_gate_tripped"}`,
       };
+    }
+    if (run.needsReconciliation) {
+      return {
+        resumable: false as const,
+        reason: `needs_reconciliation:${run.lastError ?? "manual_reconciliation_required"}`,
+      };
+    }
+    for (const activeStatus of ["queued", "sending", "paused"] as const) {
+      const otherRuns = await ctx.db
+        .query("batchBroadcastRuns")
+        .withIndex("by_campaign_status", (q) =>
+          q.eq("campaignId", run.campaignId).eq("status", activeStatus),
+        )
+        .collect();
+      const conflict = otherRuns.find((other) => other.runId !== runId);
+      if (conflict) {
+        return {
+          resumable: false as const,
+          reason: `campaign_already_active:${conflict.runId}`,
+        };
+      }
     }
     const now = Date.now();
     if (
@@ -1168,9 +1229,9 @@ async function runChunkLoop(
       pacingMs: runSnapshot.pacingMs,
       ...(testPacingSleep ? { sleep: testPacingSleep } : {}),
     });
-    transport ??= createTransport(runSnapshot.from, runSnapshot.replyTo);
 
     try {
+      transport ??= createTransport(runSnapshot.from, runSnapshot.replyTo);
       const messages = await buildBatchMessages({
         recipients: next.recipients,
         campaignId: runSnapshot.campaignId,
@@ -1187,7 +1248,11 @@ async function runChunkLoop(
         { runId, leaseId, chunkDocId: next.chunkDocId },
       );
       if (!dispatchClaim.ok) {
-        return { status: "stopped", chunksSentThisInvocation, scheduledContinuation: false };
+        return {
+          status: dispatchClaim.reason,
+          chunksSentThisInvocation,
+          scheduledContinuation: false,
+        };
       }
 
       const result = await sendChunkWithBisect({
@@ -1223,6 +1288,19 @@ async function runChunkLoop(
         return { status: "stopped", chunksSentThisInvocation, scheduledContinuation: false };
       }
     } catch (err) {
+      if (
+        err instanceof BatchPartialSendError &&
+        (err.sent.length > 0 || err.rejected.length > 0)
+      ) {
+        await ctx.runMutation(internal.broadcast.batchRunner._completeBatchChunk, {
+          runId,
+          leaseId,
+          chunkDocId: next.chunkDocId,
+          sentEmails: err.sent.map((entry) => entry.email),
+          rejectedEmails: err.rejected.map((entry) => entry.email),
+          withdrawn: true,
+        });
+      }
       const message = err instanceof Error ? err.message : String(err);
       await ctx.runMutation(internal.broadcast.batchRunner._markRunFailed, {
         runId,
@@ -1339,6 +1417,9 @@ export const startBatchBroadcast = internalAction({
         skippedDeletingCount += page.skippedDeleting;
         skippedDuplicateCount += page.skippedDuplicate;
         for (const email of page.seenEmails) {
+          if (args.maxRecipients !== undefined && eligibleCount >= args.maxRecipients) {
+            break;
+          }
           if (seen.has(email)) {
             skippedDuplicateCount++;
           } else {
@@ -1346,7 +1427,12 @@ export const startBatchBroadcast = internalAction({
             eligibleCount++;
           }
         }
-        if (page.isDone) break;
+        if (
+          page.isDone ||
+          (args.maxRecipients !== undefined && eligibleCount >= args.maxRecipients)
+        ) {
+          break;
+        }
         cursor = page.continueCursor;
       }
 
@@ -1369,7 +1455,7 @@ export const startBatchBroadcast = internalAction({
       };
     }
 
-    const runId = `batch-${canonicalCampaignId}-${canonicalWaveId}-${Date.now()}`;
+    const runId = `batch-${canonicalCampaignId.slice(0, 32)}-${canonicalWaveId.slice(0, 32)}-${Date.now()}`;
     const leaseId = makeLeaseId();
     await ctx.runMutation(internal.broadcast.batchRunner._createBatchRun, {
       runId,

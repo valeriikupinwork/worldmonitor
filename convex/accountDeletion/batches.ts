@@ -704,6 +704,26 @@ async function eraseEmailKeyed(
   deletion: DeletionDoc,
   budget: number,
 ): Promise<{ writes: number; done: boolean }> {
+  let writes = 0;
+
+  // Strip recipients directly linked by deletion.userId from pending batch
+  // broadcast chunks regardless of whether verifiedEmail was captured.
+  const pendingChunksByUser = await ctx.db
+    .query("batchBroadcastChunks")
+    .withIndex("by_status", (q) => q.eq("status", "pending"))
+    .collect();
+  for (const chunk of pendingChunksByUser) {
+    const filtered = chunk.recipients.filter((r) => r.targetId !== deletion.userId);
+    if (filtered.length !== chunk.recipients.length) {
+      await ctx.db.patch(chunk._id, {
+        recipients: filtered,
+        ...(chunk.dispatchedAt !== undefined ? { scrubbedAfterDispatch: true } : {}),
+      });
+      writes += 1;
+      if (writes >= budget) return { writes, done: false };
+    }
+  }
+
   const email = deletion.verifiedEmail;
   if (!email) {
     // No verified proof of this subject's address was captured before Clerk
@@ -715,16 +735,15 @@ async function eraseEmailKeyed(
     // amount of re-running the runbook command repairs it. Record it instead.
     if (!deletion.emailKeyedSkipped) {
       await ctx.db.patch(deletion._id, { emailKeyedSkipped: true });
-      return { writes: 1, done: true };
+      return { writes: writes + 1, done: true };
     }
-    return { writes: 0, done: true };
+    return { writes, done: true };
   }
   // An operator supplied confirmed proof; the gap is closed.
   if (deletion.emailKeyedSkipped) {
     await ctx.db.patch(deletion._id, { emailKeyedSkipped: undefined });
   }
 
-  let writes = 0;
   const referralCredits = await ctx.db
     .query("userReferralCredits")
     .withIndex("by_refereeEmail", (q) => q.eq("refereeEmail", email))
@@ -786,18 +805,19 @@ async function eraseEmailKeyed(
   }
 
   // Pending batch broadcast chunks hold temporary recipient lists while in flight;
-  // completed chunks clear `recipients: []` on completion. Strip the erased user
-  // from any pending chunk so neither email nor userId remains.
+  // completed chunks clear `recipients: []` on completion. Strip the erased email
+  // from any pending chunk and flag dispatched chunks for reconciliation.
   const pendingChunks = await ctx.db
     .query("batchBroadcastChunks")
     .withIndex("by_status", (q) => q.eq("status", "pending"))
     .collect();
   for (const chunk of pendingChunks) {
-    const filtered = chunk.recipients.filter(
-      (r) => r.normalizedEmail !== email && r.targetId !== deletion.userId,
-    );
+    const filtered = chunk.recipients.filter((r) => r.normalizedEmail !== email);
     if (filtered.length !== chunk.recipients.length) {
-      await ctx.db.patch(chunk._id, { recipients: filtered });
+      await ctx.db.patch(chunk._id, {
+        recipients: filtered,
+        ...(chunk.dispatchedAt !== undefined ? { scrubbedAfterDispatch: true } : {}),
+      });
       writes += 1;
       if (writes >= budget) return { writes, done: false };
     }
