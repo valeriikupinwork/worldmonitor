@@ -1319,3 +1319,32 @@ describe('router-only blocks: size and sanitizing', () => {
     }
   });
 });
+
+// ── A standing section the energy shock block is read beside ─────────────────
+
+describe('gas storage names its countries (#12114)', { concurrency: 1 }, () => {
+  let harness: Harness | undefined;
+  afterEach(() => {
+    harness?.restore();
+    harness = undefined;
+  });
+
+  it('gives a European country by name, so Slovakia\'s SK is not read as South Korea', async () => {
+    // Asked what a Malacca blockade would do to South Korea, six of eight answers gave "SK: 41.1%" as South Korea's gas storage.
+    const question = 'What would a Malacca blockade do to South Korea\'s fuel supply?';
+    harness = withStubs({
+      redis: {
+        'energy:gas-storage:v1:_countries': ['SK', 'DE'],
+        'energy:gas-storage:v1:SK': { iso2: 'SK', fillPct: 41.1, trend: 'withdrawing' },
+        'energy:gas-storage:v1:DE': { iso2: 'DE', fillPct: 48, trend: 'withdrawing' },
+      },
+    });
+    const restoreConsole = silenceConsole();
+    try {
+      const ctx = await assembleAnalystContext(undefined, 'all', question, question, { routingDecisionPromise: DEFAULT_ROUTING() });
+      assert.equal(ctx.gasStorage, 'Europe only, lowest fill first: Slovakia 41.1% (withdrawing) | Germany 48.0% (withdrawing)');
+    } finally {
+      restoreConsole();
+    }
+  });
+});
