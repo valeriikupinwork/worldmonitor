@@ -548,3 +548,157 @@ describe("Resend webhook engagement capture for brief and alert emails (#11506)"
     expect(await rows(t)).toEqual([]);
   });
 });
+
+describe("Resend webhook tag-based batch broadcast routing (#12158)", () => {
+  afterEach(() => {
+    vi.restoreAllMocks();
+    delete process.env.RESEND_WEBHOOK_SECRET;
+  });
+
+  async function post(
+    t: ReturnType<typeof convexTest>,
+    event: Record<string, unknown>,
+    messageId: string,
+  ) {
+    const payload = JSON.stringify(event);
+    const signature = await signPayload(payload, { messageId });
+    return await t.fetch("/resend-webhook", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "svix-id": messageId,
+        "svix-timestamp": String(TEST_NOW_SECONDS),
+        "svix-signature": `v1,${signature}`,
+      },
+      body: payload,
+    });
+  }
+
+  function setup() {
+    vi.spyOn(Date, "now").mockReturnValue(TEST_NOW_MS);
+    vi.spyOn(console, "log").mockImplementation(() => undefined);
+    process.env.RESEND_WEBHOOK_SECRET = RESEND_WEBHOOK_SECRET;
+    return convexTest(schema, modules);
+  }
+
+  test("falls back to tags.wave_id (object and array shapes) into broadcastEvents and keeps bounce/complaint suppression identical", async () => {
+    const t = setup();
+    const resDeliv = await post(
+      t,
+      {
+        type: "email.delivered",
+        created_at: "2023-11-14T22:13:20.000Z",
+        data: {
+          email_id: "e_batch_1",
+          to: ["good@acme.io"],
+          tags: { campaign_id: "post-bf-2026", wave_id: "wave_batch_1" },
+        },
+      },
+      "msg_batch_deliv",
+    );
+    expect(resDeliv.status).toBe(200);
+
+    const resHardBounce = await post(
+      t,
+      {
+        type: "email.bounced",
+        created_at: "2023-11-14T22:13:21.000Z",
+        data: {
+          email_id: "e_batch_2",
+          to: ["hardbounce@acme.io"],
+          bounce: { type: "Permanent", subType: "General" },
+          tags: [
+            { name: "campaign_id", value: "post-bf-2026" },
+            { name: "wave_id", value: "wave_batch_1" },
+          ],
+        },
+      },
+      "msg_batch_hb",
+    );
+    expect(resHardBounce.status).toBe(200);
+
+    const resSoftBounce = await post(
+      t,
+      {
+        type: "email.bounced",
+        created_at: "2023-11-14T22:13:22.000Z",
+        data: {
+          email_id: "e_batch_3",
+          to: ["softbounce@acme.io"],
+          bounce: { type: "Transient", subType: "MailboxFull" },
+          tags: { campaign_id: "post-bf-2026", wave_id: "wave_batch_1" },
+        },
+      },
+      "msg_batch_sb",
+    );
+    expect(resSoftBounce.status).toBe(200);
+
+    const resComplained = await post(
+      t,
+      {
+        type: "email.complained",
+        created_at: "2023-11-14T22:13:23.000Z",
+        data: {
+          email_id: "e_batch_4",
+          to: ["complained@acme.io"],
+          tags: { campaign_id: "post-bf-2026", wave_id: "wave_batch_1" },
+        },
+      },
+      "msg_batch_comp",
+    );
+    expect(resComplained.status).toBe(200);
+
+    const resOpened = await post(
+      t,
+      {
+        type: "email.opened",
+        created_at: "2023-11-14T22:13:24.000Z",
+        data: {
+          email_id: "e_batch_1",
+          to: ["good@acme.io"],
+          tags: { campaign_id: "post-bf-2026", wave_id: "wave_batch_1" },
+        },
+      },
+      "msg_batch_open",
+    );
+    expect(resOpened.status).toBe(200);
+
+    const events = await t.run((ctx) => ctx.db.query("broadcastEvents").collect());
+    expect(events).toHaveLength(5);
+    expect(events.every((e) => e.broadcastId === "wave_batch_1")).toBe(true);
+
+    const suppressions = await t.run((ctx) => ctx.db.query("emailSuppressions").collect());
+    expect(
+      suppressions.map((s) => [s.normalizedEmail, s.reason]).sort(),
+    ).toEqual([
+      ["complained@acme.io", "complaint"],
+      ["hardbounce@acme.io", "bounce"],
+    ]);
+
+    const softStrikes = await t.run((ctx) => ctx.db.query("emailSoftBounces").collect());
+    expect(softStrikes).toHaveLength(1);
+    expect(softStrikes[0]?.normalizedEmail).toBe("softbounce@acme.io");
+  });
+
+  test("prefers explicit data.broadcast_id over tags.wave_id when both are present", async () => {
+    const t = setup();
+    const res = await post(
+      t,
+      {
+        type: "email.delivered",
+        created_at: "2023-11-14T22:13:20.000Z",
+        data: {
+          email_id: "e_both",
+          broadcast_id: "b_explicit",
+          to: ["good@acme.io"],
+          tags: { wave_id: "wave_fallback" },
+        },
+      },
+      "msg_both",
+    );
+    expect(res.status).toBe(200);
+    const events = await t.run((ctx) => ctx.db.query("broadcastEvents").collect());
+    expect(events).toHaveLength(1);
+    expect(events[0]?.broadcastId).toBe("b_explicit");
+  });
+});
