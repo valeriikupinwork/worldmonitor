@@ -1327,6 +1327,7 @@ async function computeRead(def: DatasetBlockDefinition, source: DatasetSourceInp
     return data === null || data === undefined ? { status: 'error', data: null, fetchedAt: null } : { status: 'hit', data, fetchedAt: null };
   } catch (err) {
     console.warn(`[chat-analyst] dataset block ${def.id}: computed payload failed:`, err instanceof Error ? err.message : String(err));
+    void captureSilentError(err, { tags: { route: 'intelligence/chat-analyst-datasets', step: 'dataset-block-compute', dataset: def.id } });
     return { status: 'error', data: null, fetchedAt: null };
   } finally {
     if (timer !== undefined) clearTimeout(timer);
