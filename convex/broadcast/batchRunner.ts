@@ -1039,6 +1039,23 @@ export const _prepareResumeRun = internalMutation({
         };
       }
     }
+    if (!run.needsReconciliation) {
+      const failedRuns = await ctx.db
+        .query("batchBroadcastRuns")
+        .withIndex("by_campaign_status", (q) =>
+          q.eq("campaignId", run.campaignId).eq("status", "failed"),
+        )
+        .collect();
+      const unreconciledPeer = failedRuns.find(
+        (other) => other.runId !== runId && other.needsReconciliation === true,
+      );
+      if (unreconciledPeer) {
+        return {
+          resumable: false as const,
+          reason: `campaign_has_unreconciled_run:${unreconciledPeer.runId}`,
+        };
+      }
+    }
     if (
       run.status === "sending" &&
       run.activeLeaseExpiresAt !== undefined &&
