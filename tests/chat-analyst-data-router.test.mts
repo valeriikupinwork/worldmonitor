@@ -1342,7 +1342,49 @@ describe('gas storage names its countries (#12114)', { concurrency: 1 }, () => {
     const restoreConsole = silenceConsole();
     try {
       const ctx = await assembleAnalystContext(undefined, 'all', question, question, { routingDecisionPromise: DEFAULT_ROUTING() });
-      assert.equal(ctx.gasStorage, 'Europe only, lowest fill first: Slovakia 41.1% (withdrawing) | Germany 48.0% (withdrawing)');
+      assert.equal(
+        ctx.gasStorage,
+        'No fill level for the European Union as a whole loaded for this answer.\nLowest fill among European countries: Slovakia 41.1% (withdrawing) | Germany 48.0% (withdrawing)',
+      );
+    } finally {
+      restoreConsole();
+    }
+  });
+
+  it('leads with the fill level of the European Union as a whole (#12135)', async () => {
+    // "How full is EU gas storage?" got the five emptiest countries and no EU figure, though the seed holds one.
+    const question = 'How full is EU gas storage?';
+    harness = withStubs({
+      redis: {
+        'economic:eu-gas-storage:v1': { fillPct: 61.33, fillPctChange1d: -0.56, trend: 'withdrawing', updatedAt: '2026-12-05' },
+        'energy:gas-storage:v1:_countries': ['SK', 'DE'],
+        'energy:gas-storage:v1:SK': { iso2: 'SK', fillPct: 41.1, trend: 'withdrawing' },
+        'energy:gas-storage:v1:DE': { iso2: 'DE', fillPct: 48, trend: 'withdrawing' },
+      },
+    });
+    const restoreConsole = silenceConsole();
+    try {
+      const ctx = await assembleAnalystContext(undefined, 'all', question, question, { routingDecisionPromise: DEFAULT_ROUTING() });
+      assert.equal(
+        ctx.gasStorage,
+        'European Union as a whole: 61.3% full on 2026-12-05, down 0.56 points on the day (withdrawing).\nLowest fill among European countries: Slovakia 41.1% (withdrawing) | Germany 48.0% (withdrawing)',
+      );
+    } finally {
+      restoreConsole();
+    }
+  });
+
+  it('gives the European Union level alone when no country row loads, and nothing when neither loads', async () => {
+    const question = 'How full is EU gas storage?';
+    harness = withStubs({ redis: { 'economic:eu-gas-storage:v1': { fillPct: 61.33, fillPctChange1d: 0.2, trend: 'injecting', updatedAt: 'not a date' } } });
+    const restoreConsole = silenceConsole();
+    try {
+      const ctx = await assembleAnalystContext(undefined, 'all', question, question, { routingDecisionPromise: DEFAULT_ROUTING() });
+      assert.equal(ctx.gasStorage, 'European Union as a whole: 61.3% full, up 0.20 points on the day (injecting).');
+      harness.restore();
+      harness = withStubs({ redis: { 'economic:eu-gas-storage:v1': { fillPct: 0, unavailable: true } } });
+      const empty = await assembleAnalystContext(undefined, 'all', question, question, { routingDecisionPromise: DEFAULT_ROUTING() });
+      assert.equal(empty.gasStorage, undefined);
     } finally {
       restoreConsole();
     }

@@ -609,6 +609,17 @@ describe('#12114 blocks from a production snapshot', () => {
     assert.match(buildKeywordSpikes({ result: { ...result, note: 'partial story-store read; spikes may be incomplete and were not cached' }, takedowns: new Set<string>() }, input('spikes'))!, /Some stories could not be read/);
     assert.equal(buildKeywordSpikes(null, input('spikes')), null);
   });
+
+  it('says a term had no earlier stories, where the reader gives a rate of zero', () => {
+    // The reader sets the rate to 0 when the term is in no story of the baseline hours. "liberals: 9 stories, 0.0 times its usual rate"
+    // was read as a term that is not elevated.
+    const result = structuredClone(snapshot.computed.keywordSpikes.result);
+    const fresh = { term: 'liberals', count: 9, baseline: 0, multiplier: 0, uniqueSources: 5, sampleHeadlines: [] };
+    const body = buildKeywordSpikes({ result: { ...result, spikes: [fresh, result.spikes[0]] }, takedowns: null }, input('Which keywords are spiking?'))!;
+    assert.match(body, /\n- liberals: 9 stories, none in the \d+ hours before, 5 publishers\n/);
+    assert.doesNotMatch(body, /0\.0 times/);
+    assert.match(body, /is well above its usual rate, or it was in no story of the hours before\./);
+  });
 });
 
 // ── Third-party text ─────────────────────────────────────────────────────────
