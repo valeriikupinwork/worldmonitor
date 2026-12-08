@@ -1559,6 +1559,10 @@ export default defineSchema({
     // trust. Recorded so the gap is visible and repairable instead of silent;
     // `accountDeletion/batches:completeEmailKeyedErasure` clears it.
     emailKeyedSkipped: v.optional(v.boolean()),
+    batchBroadcastChunkScrubStatus: v.optional(
+      v.union(v.literal("pending"), v.literal("failed"), v.literal("done")),
+    ),
+    batchBroadcastChunkScrubCursor: v.optional(v.string()),
     externalAttempts: v.optional(v.number()),
     // Consecutive failures of the Convex-side batch stepper. A write conflict
     // on a globally shared aggregate row is routine, so a batch failure is
@@ -2578,6 +2582,7 @@ export default defineSchema({
     skippedDuplicateCount: v.number(),
     rejectedCount: v.number(),
     chunksProcessed: v.number(),
+    lastKillGateCheckedChunk: v.optional(v.number()),
     killGateReason: v.optional(v.string()),
     lastError: v.optional(v.string()),
     needsReconciliation: v.optional(v.boolean()),

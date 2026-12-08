@@ -1732,4 +1732,51 @@ describe("account deletion — batch broadcast erasure", () => {
       expect(chunk?.scrubbedAfterDispatch).toBe(true);
     });
   });
+
+  test("paginates across >200 failed batchBroadcastChunks and scrubs recipients beyond the first page", async () => {
+    const t = await makeT();
+    await seedUser(t, USER_A);
+    const now = Date.now();
+
+    const lateChunkId = await t.run(async (ctx) => {
+      for (let i = 0; i < 205; i++) {
+        await ctx.db.insert("batchBroadcastChunks", {
+          runId: `run_old_failed_${i}`,
+          chunkIndex: 0,
+          idempotencyKey: `wm-batch:run_old_failed_${i}:0`,
+          status: "failed",
+          recipients: [
+            { normalizedEmail: `other-${i}@example.com`, targetType: "registration", targetId: `reg_${i}` },
+          ],
+          sentCount: 0,
+          rejectedCount: 0,
+          createdAt: now + i,
+        });
+      }
+      return await ctx.db.insert("batchBroadcastChunks", {
+        runId: "run_late_failed",
+        chunkIndex: 0,
+        idempotencyKey: "wm-batch:run_late_failed:0",
+        status: "failed",
+        dispatchedAt: now + 300,
+        recipients: [
+          { normalizedEmail: USER_A.email, targetType: "registration", targetId: "reg_late_a" },
+          { normalizedEmail: USER_B.email, targetType: "registration", targetId: "reg_late_b" },
+        ],
+        sentCount: 0,
+        rejectedCount: 0,
+        createdAt: now + 300,
+      });
+    });
+
+    await t
+      .withIdentity(USER_A)
+      .action(api.accountDeletion.erase.requestAccountDeletion, {});
+    await drainErase(t);
+
+    expect((await deletionRow(t, USER_A.subject))?.status).toBe("complete");
+    const lateChunk = await t.run(async (ctx) => ctx.db.get(lateChunkId));
+    expect(lateChunk?.recipients.map((r) => r.normalizedEmail)).toEqual([USER_B.email]);
+    expect(lateChunk?.scrubbedAfterDispatch).toBe(true);
+  });
 });

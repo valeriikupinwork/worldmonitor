@@ -1749,4 +1749,258 @@ describe("batchBroadcastRunner", () => {
     expect(dry.eligibleCount).toBe(2);
     expect(dry.skippedInvalidCount).toBe(0);
   });
+
+  it("atomically rejects dispatch when an opt-out lands before _markChunkDispatched without setting dispatchedAt", async () => {
+    const t = convexTest(schema, modules);
+    const runId = "batch-atomic-dispatch-check";
+    const leaseId = "lease-atomic-dispatch";
+
+    const { chunkId } = await t.run(async (ctx) => {
+      const now = Date.now();
+      const reg1 = await ctx.db.insert("registrations", {
+        email: "stay@realdomain.com",
+        normalizedEmail: "stay@realdomain.com",
+        source: "waitlist",
+        registeredAt: now,
+      });
+      const reg2 = await ctx.db.insert("registrations", {
+        email: "late-unsub@realdomain.com",
+        normalizedEmail: "late-unsub@realdomain.com",
+        source: "waitlist",
+        registeredAt: now,
+      });
+      await ctx.db.insert("batchBroadcastRuns", {
+        runId,
+        campaignId: "atomic_dispatch_campaign",
+        waveId: "wave_atomic_dispatch",
+        source: "registrations",
+        status: "sending",
+        stopRequested: false,
+        from: "WorldMonitor <news@mail.worldmonitor.app>",
+        replyTo: "support@worldmonitor.app",
+        subject: "Atomic Dispatch",
+        htmlTemplate: HTML_TEMPLATE,
+        textTemplate: TEXT_TEMPLATE,
+        physicalAddress: PHYSICAL_ADDRESS,
+        chunkSize: 10,
+        pacingMs: 400,
+        killGateCheckIntervalChunks: 10,
+        bounceKillThreshold: 0.04,
+        complaintKillThreshold: 0.0008,
+        nextChunkIndex: 1,
+        sourceExhausted: true,
+        sentCount: 0,
+        skippedInvalidCount: 0,
+        skippedSuppressedCount: 0,
+        skippedDeletingCount: 0,
+        skippedDuplicateCount: 0,
+        rejectedCount: 0,
+        chunksProcessed: 0,
+        activeLeaseId: leaseId,
+        activeLeaseExpiresAt: now + 60_000,
+        createdAt: now,
+        updatedAt: now,
+      });
+      const chunkId = await ctx.db.insert("batchBroadcastChunks", {
+        runId,
+        chunkIndex: 0,
+        idempotencyKey: `wm-batch:${runId}:0`,
+        status: "pending",
+        recipients: [
+          { normalizedEmail: "stay@realdomain.com", targetType: "registration", targetId: reg1 },
+          { normalizedEmail: "late-unsub@realdomain.com", targetType: "registration", targetId: reg2 },
+        ],
+        sentCount: 0,
+        rejectedCount: 0,
+        createdAt: now,
+      });
+      await ctx.db.insert("emailSuppressions", {
+        normalizedEmail: "late-unsub@realdomain.com",
+        reason: "unsubscribe",
+        suppressedAt: now + 1,
+        source: "one-click-unsubscribe:marketing:registration",
+      });
+      return { chunkId };
+    });
+
+    const claim = await t.mutation(internal.broadcast.batchRunner._markChunkDispatched, {
+      runId,
+      leaseId,
+      chunkDocId: chunkId,
+      expectedEmails: ["stay@realdomain.com", "late-unsub@realdomain.com"],
+    });
+    expect(claim).toEqual({ ok: false, reason: "recipients_changed" });
+
+    const chunkAfter = await t.run(async (ctx) => ctx.db.get(chunkId));
+    expect(chunkAfter?.dispatchedAt).toBeUndefined();
+  });
+
+  it("evaluates an overdue kill-gate checkpoint before sending the next chunk after reconciling a failed chunk as already_sent", async () => {
+    const t = convexTest(schema, modules);
+    const { transport, calls } = createRecordingTransport();
+    restoreTransport = setBatchTransportForTests(() => transport);
+
+    const runId = "batch-reconciled-killgate";
+    await t.run(async (ctx) => {
+      const now = Date.now();
+      const reg1 = await ctx.db.insert("registrations", {
+        email: "done-chunk@realdomain.com",
+        normalizedEmail: "done-chunk@realdomain.com",
+        source: "waitlist",
+        registeredAt: now,
+      });
+      await ctx.db.insert("registrations", {
+        email: "next-chunk@realdomain.com",
+        normalizedEmail: "next-chunk@realdomain.com",
+        source: "waitlist",
+        registeredAt: now,
+      });
+      await ctx.db.insert("batchBroadcastRuns", {
+        runId,
+        campaignId: "reconciled_kg_campaign",
+        waveId: "wave_reconciled_kg",
+        source: "registrations",
+        status: "failed",
+        needsReconciliation: true,
+        stopRequested: false,
+        from: "WorldMonitor <news@mail.worldmonitor.app>",
+        replyTo: "support@worldmonitor.app",
+        subject: "Reconciled Kill Gate",
+        htmlTemplate: HTML_TEMPLATE,
+        textTemplate: TEXT_TEMPLATE,
+        physicalAddress: PHYSICAL_ADDRESS,
+        chunkSize: 1,
+        pacingMs: 400,
+        killGateCheckIntervalChunks: 1,
+        bounceKillThreshold: 0.04,
+        complaintKillThreshold: 0.0008,
+        nextChunkIndex: 1,
+        sourceExhausted: false,
+        sentCount: 0,
+        skippedInvalidCount: 0,
+        skippedSuppressedCount: 0,
+        skippedDeletingCount: 0,
+        skippedDuplicateCount: 0,
+        rejectedCount: 0,
+        chunksProcessed: 0,
+        createdAt: now,
+        updatedAt: now,
+      });
+      await ctx.db.insert("batchBroadcastChunks", {
+        runId,
+        chunkIndex: 0,
+        idempotencyKey: `wm-batch:${runId}:0`,
+        status: "failed",
+        dispatchedAt: now,
+        recipients: [
+          { normalizedEmail: "done-chunk@realdomain.com", targetType: "registration", targetId: reg1 },
+        ],
+        sentCount: 0,
+        rejectedCount: 0,
+        createdAt: now,
+      });
+      // Seed 100 delivered and 1 complaint (1.0% > 0.08% threshold) before resume.
+      for (let i = 0; i < 100; i++) {
+        await ctx.db.insert("broadcastEvents", {
+          broadcastId: "wave_reconciled_kg",
+          eventType: "email.delivered",
+          occurredAt: now,
+          webhookEventId: `del_rec_${i}`,
+        });
+      }
+      await ctx.db.insert("broadcastEvents", {
+        broadcastId: "wave_reconciled_kg",
+        eventType: "email.complained",
+        occurredAt: now,
+        webhookEventId: "cmp_rec_1",
+      });
+    });
+
+    const resumed = await t.action(internal.broadcast.batchRunner.resumeBatchBroadcast, {
+      runId,
+      dryRun: false,
+      reconciledChunkResolution: "already_sent",
+    });
+
+    expect(resumed.dryRun).toBe(false);
+    if (!resumed.dryRun) {
+      expect(resumed.resumed).toBe(true);
+      expect(resumed.status).toBe("killed");
+    }
+    // Must kill BEFORE posting chunk 1 to Resend!
+    expect(calls).toHaveLength(0);
+  });
+
+  it("preserves failedIdempotencyKey and partial send error when rejection circuit breaker also trips", async () => {
+    const t = convexTest(schema, modules);
+    let call = 0;
+
+    restoreTransport = setBatchTransportForTests(() => ({
+      name: "breaker-and-partial-500-mock",
+      maxBatchSize: 100,
+      async sendBatch(messages) {
+        call++;
+        if (call === 1) {
+          // Root of 10 recipients -> 422 bisect
+          throw new ResendSendError(422, "Invalid `to` field");
+        }
+        // Reject left 5 recipients (indices 0..4) individually via 422
+        if (messages.every((m) => Number(m.to.match(/\d+/)![0]) < 5)) {
+          throw new ResendSendError(422, "Invalid `to` field");
+        }
+        // Right half (indices 5..9) fails ambiguously with 500
+        throw new ResendSendError(500, "ambiguous_right_half_500");
+      },
+    }));
+
+    await t.run(async (ctx) => {
+      const now = Date.now();
+      for (let i = 0; i < 10; i++) {
+        await ctx.db.insert("registrations", {
+          email: `mix${i}@realdomain.com`,
+          normalizedEmail: `mix${i}@realdomain.com`,
+          source: "waitlist",
+          registeredAt: now,
+        });
+      }
+    });
+
+    const runId = "batch-breaker-plus-500";
+    const leaseId = "lease-breaker-plus-500";
+    await t.mutation(internal.broadcast.batchRunner._createBatchRun, {
+      runId,
+      leaseId,
+      campaignId: "breaker_500_campaign",
+      waveId: "wave_breaker_500",
+      source: "registrations",
+      from: "WorldMonitor <news@mail.worldmonitor.app>",
+      replyTo: "support@worldmonitor.app",
+      subject: "Breaker + 500",
+      htmlTemplate: HTML_TEMPLATE,
+      textTemplate: TEXT_TEMPLATE,
+      physicalAddress: PHYSICAL_ADDRESS,
+      chunkSize: 10,
+      pacingMs: 400,
+      killGateCheckIntervalChunks: 10,
+      bounceKillThreshold: 0.04,
+      complaintKillThreshold: 0.0008,
+    });
+
+    await expect(
+      t.action(internal.broadcast.batchRunner.processBatchWaveChunks, { runId, leaseId }),
+    ).rejects.toThrow(/Resend 500/);
+
+    const status = await t.query(internal.broadcast.batchRunner.getBatchBroadcastStatus, {
+      runId,
+    });
+    expect(status?.status).toBe("failed");
+    expect(status?.needsReconciliation).toBe(true);
+    expect(status?.lastError).toContain("rejection_circuit_breaker");
+    expect(status?.lastError).toContain("Resend 500");
+    expect(status?.failedChunk?.failedIdempotencyKey).toBe(`wm-batch:${runId}:0:5-9`);
+
+    // Must still skip auto-suppressing the 5 rejected recipients when breaker trips.
+    const suppressions = await t.run(async (ctx) => ctx.db.query("emailSuppressions").collect());
+    expect(suppressions).toHaveLength(0);
+  });
 });

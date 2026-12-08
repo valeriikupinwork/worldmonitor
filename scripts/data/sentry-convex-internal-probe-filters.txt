@@ -95,6 +95,7 @@
 *Could not find public function for 'broadcast/batchRunner:_markRunKilled'*
 *Could not find public function for 'broadcast/batchRunner:_prepareOrLoadNextChunk'*
 *Could not find public function for 'broadcast/batchRunner:_prepareResumeRun'*
+*Could not find public function for 'broadcast/batchRunner:_recordKillGateChecked'*
 *Could not find public function for 'broadcast/batchRunner:_scanDryRunPage'*
 *Could not find public function for 'broadcast/batchRunner:getBatchBroadcastStatus'*
 *Could not find public function for 'broadcast/batchRunner:processBatchWaveChunks'*

@@ -39,7 +39,7 @@ export type BroadcastBatchMessage = {
 export type BroadcastBatchSendOptions = {
   idempotencyKey: string;
   stillWanted?: () => Promise<boolean>;
-  onHttpAttempt?: () => Promise<void>;
+  onHttpAttempt?: () => Promise<boolean | void>;
 };
 
 export type BroadcastBatchSendOutcome =
@@ -204,10 +204,17 @@ export class ResendBatchTransport implements BroadcastBatchTransport {
       "Idempotency-Key": options.idempotencyKey,
     };
 
+    class RetryWithdrawnError extends Error {}
+
     let attempt = 0;
     const doFetch = async () => {
       if (attempt > 0 && options.onHttpAttempt) {
-        await options.onHttpAttempt();
+        const waited = await options.onHttpAttempt();
+        // If pacing added an extra wait after fetchResendWithRateLimitRetry checked
+        // stillWanted, re-check eligibility immediately before the retry POST.
+        if (waited !== false && options.stillWanted && !(await options.stillWanted())) {
+          throw new RetryWithdrawnError();
+        }
       }
       attempt++;
       return await this.fetchImpl(RESEND_EMAILS_BATCH_URL, {
@@ -218,9 +225,17 @@ export class ResendBatchTransport implements BroadcastBatchTransport {
       });
     };
 
-    const res = options.stillWanted
-      ? await fetchResendWithRateLimitRetry(doFetch, options.stillWanted)
-      : await fetchResendWithRateLimitRetry(doFetch);
+    let res: Response | null;
+    try {
+      res = options.stillWanted
+        ? await fetchResendWithRateLimitRetry(doFetch, options.stillWanted)
+        : await fetchResendWithRateLimitRetry(doFetch);
+    } catch (err) {
+      if (err instanceof RetryWithdrawnError) {
+        return { status: "withdrawn" };
+      }
+      throw err;
+    }
 
     if (res === null) {
       return { status: "withdrawn" };
@@ -422,11 +437,7 @@ export async function sendChunkWithBisect(args: {
         stillWanted: stillWanted
           ? async () => (await checkStillWanted(slice)) === "active"
           : undefined,
-        onHttpAttempt: pacer
-          ? async () => {
-              await pacer.waitTurn();
-            }
-          : undefined,
+        onHttpAttempt: pacer ? () => pacer.waitTurn() : undefined,
       });
       if (outcome.status === "withdrawn") {
         withdrawn = true;

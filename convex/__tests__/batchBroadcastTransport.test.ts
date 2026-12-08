@@ -474,11 +474,44 @@ describe("ResendBatchTransport error, withdrawal, and pacing hooks", () => {
         idempotencyKey: "wm-batch:run_429_pace:0",
         onHttpAttempt: async () => {
           retryHookCalls++;
+          return true;
         },
       });
       expect(attempt).toBe(2);
       expect(retryHookCalls).toBe(1);
       expect(outcome).toEqual({ status: "sent", ids: ["em_retry"] });
+    } finally {
+      restore();
+    }
+  });
+
+  test("withdraws before 429 retry POST when stillWanted flips false during onHttpAttempt pacing wait", async () => {
+    const restore = setResendRetrySleepForTests(async () => undefined);
+    try {
+      let attempt = 0;
+      let wanted = true;
+      const transport = new ResendBatchTransport({
+        apiKey: "re_test_key",
+        fetchImpl: (async () => {
+          attempt++;
+          return new Response("rate limited", {
+            status: 429,
+            headers: { "retry-after": "1" },
+          });
+        }) as typeof fetch,
+      });
+
+      const outcome = await transport.sendBatch([makeMessage("ok@acme.io")], {
+        idempotencyKey: "wm-batch:run_429_postpace_withdraw:0",
+        stillWanted: async () => wanted,
+        onHttpAttempt: async () => {
+          // Simulate an opt-out committing during the extra pacing wait after retry sleep.
+          wanted = false;
+          return true;
+        },
+      });
+      expect(attempt).toBe(1);
+      expect(outcome).toEqual({ status: "withdrawn" });
     } finally {
       restore();
     }
