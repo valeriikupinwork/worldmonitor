@@ -260,4 +260,28 @@ describe("sendChunkWithBisect", () => {
     ).rejects.toThrow(/Resend 500/);
     expect(calls).toBe(1);
   });
+
+  test("propagates shared campaign 422 errors (e.g. unverified from domain) without bisecting or suppressing", async () => {
+    let calls = 0;
+    const transport: BroadcastBatchTransport = {
+      name: "shared-422-mock",
+      maxBatchSize: 100,
+      async sendBatch() {
+        calls++;
+        throw new ResendSendError(
+          422,
+          '{"name":"validation_error","message":"The from domain is not verified"}',
+        );
+      },
+    };
+
+    await expect(
+      sendChunkWithBisect({
+        transport,
+        messages: [makeMessage("a@acme.io"), makeMessage("b@acme.io")],
+        baseIdempotencyKey: "wm-batch:run_shared_422:0",
+      }),
+    ).rejects.toThrow(/Resend 422/);
+    expect(calls).toBe(1);
+  });
 });

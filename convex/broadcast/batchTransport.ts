@@ -275,6 +275,20 @@ export type BisectSendResult = {
   attempts: number;
 };
 
+export function isRecipientValidationError(body: string): boolean {
+  const normalized = body.toLowerCase();
+  if (
+    /\b(from|sender|reply_to|reply-to|subject|html|text|headers?|tags?|api[_ ]?key|idempotency|domain is not verified|not verified)\b/.test(
+      normalized,
+    )
+  ) {
+    return false;
+  }
+  return /\b(to|recipient|recipients|email address|mailbox|invalid.*email|email.*invalid)\b/.test(
+    normalized,
+  );
+}
+
 export async function sendChunkWithBisect(args: {
   transport: BroadcastBatchTransport;
   messages: readonly BroadcastBatchMessage[];
@@ -321,7 +335,11 @@ export async function sendChunkWithBisect(args: {
         });
       }
     } catch (err) {
-      if (err instanceof ResendSendError && (err.status === 422 || err.status === 400)) {
+      if (
+        err instanceof ResendSendError &&
+        (err.status === 422 || err.status === 400) &&
+        isRecipientValidationError(err.body)
+      ) {
         if (slice.length === 1) {
           rejected.push({
             email: slice[0]!.to,
