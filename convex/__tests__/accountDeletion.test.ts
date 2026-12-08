@@ -1492,6 +1492,7 @@ describe("account deletion registry is enforced, not documentation", () => {
     "proActivationPresentations", // anonymizeBilling: swept alongside billing rows
     "registrations",              // eraseEmailKeyed: verified-email keyed
     "contactMessages",            // eraseEmailKeyed: verified-email keyed
+    "batchBroadcastStamps",       // eraseEmailKeyed: verified-email keyed
   ]);
 
   const isExternal = (target: string): boolean =>

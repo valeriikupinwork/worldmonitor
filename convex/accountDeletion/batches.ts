@@ -775,6 +775,34 @@ async function eraseEmailKeyed(
     if (writes >= budget) return { writes, done: false };
   }
 
+  const batchStamps = await ctx.db
+    .query("batchBroadcastStamps")
+    .withIndex("by_normalizedEmail", (q) => q.eq("normalizedEmail", email))
+    .take(budget - writes);
+  for (const row of batchStamps) {
+    await ctx.db.delete(row._id);
+    writes += 1;
+    if (writes >= budget) return { writes, done: false };
+  }
+
+  // Pending batch broadcast chunks hold temporary recipient lists while in flight;
+  // completed chunks clear `recipients: []` on completion. Strip the erased user
+  // from any pending chunk so neither email nor userId remains.
+  const pendingChunks = await ctx.db
+    .query("batchBroadcastChunks")
+    .withIndex("by_status", (q) => q.eq("status", "pending"))
+    .collect();
+  for (const chunk of pendingChunks) {
+    const filtered = chunk.recipients.filter(
+      (r) => r.normalizedEmail !== email && r.targetId !== deletion.userId,
+    );
+    if (filtered.length !== chunk.recipients.length) {
+      await ctx.db.patch(chunk._id, { recipients: filtered });
+      writes += 1;
+      if (writes >= budget) return { writes, done: false };
+    }
+  }
+
   const leftoverReg = await ctx.db
     .query("registrations")
     .withIndex("by_normalized_email", (q) => q.eq("normalizedEmail", email))
@@ -790,9 +818,17 @@ async function eraseEmailKeyed(
     .withIndex("by_email", (q) => q.eq("email", email))
     .collect())
     .filter((row) => !row.userId || row.userId === deletion.userId);
+  const leftoverStamps = await ctx.db
+    .query("batchBroadcastStamps")
+    .withIndex("by_normalizedEmail", (q) => q.eq("normalizedEmail", email))
+    .take(1);
   return {
     writes,
-    done: leftoverReg.length === 0 && leftoverContact.length === 0 && leftoverInvite.length === 0,
+    done:
+      leftoverReg.length === 0 &&
+      leftoverContact.length === 0 &&
+      leftoverInvite.length === 0 &&
+      leftoverStamps.length === 0,
   };
 }
 

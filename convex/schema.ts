@@ -2579,11 +2579,15 @@ export default defineSchema({
     chunksProcessed: v.number(),
     killGateReason: v.optional(v.string()),
     lastError: v.optional(v.string()),
+    activeLeaseId: v.optional(v.string()),
+    activeLeaseExpiresAt: v.optional(v.number()),
     createdAt: v.number(),
     updatedAt: v.number(),
   })
     .index("by_runId", ["runId"])
+    .index("by_waveId", ["waveId"])
     .index("by_campaign_wave", ["campaignId", "waveId"])
+    .index("by_campaign_status", ["campaignId", "status"])
     .index("by_status", ["status"]),
 
   batchBroadcastChunks: defineTable({
@@ -2606,11 +2610,13 @@ export default defineSchema({
     sentCount: v.number(),
     rejectedCount: v.number(),
     recheckSeq: v.optional(v.number()),
+    dispatchedAt: v.optional(v.number()),
     createdAt: v.number(),
     completedAt: v.optional(v.number()),
   })
     .index("by_runId_chunkIndex", ["runId", "chunkIndex"])
-    .index("by_runId_status", ["runId", "status"]),
+    .index("by_runId_status", ["runId", "status"])
+    .index("by_status", ["status"]),
 
   batchBroadcastStamps: defineTable({
     campaignId: v.string(),
@@ -2620,6 +2626,7 @@ export default defineSchema({
     sentAt: v.number(),
   })
     .index("by_campaign_email", ["campaignId", "normalizedEmail"])
+    .index("by_normalizedEmail", ["normalizedEmail"])
     .index("by_runId", ["runId"]),
 
   // Pre-seeded, document-backed serialization point for `intelHistory.append`.
