@@ -728,9 +728,10 @@ describe('router-only blocks from a production snapshot', () => {
       assert.match(text, new RegExp(`\\nStations matching the question first, then the highest readings worldwide:\\n- ${expected}, `), question);
     }
 
-    // A station named after a neighborhood still matches its city by coordinates.
+    // A station named after a neighborhood still matches its city by coordinates and is tagged so fallback rows stay distinct.
     const tokyo = buildAirQuality(feed, input('What is the air quality in Tokyo?'))!;
-    assert.match(tokyo, /\nStations matching the question first, then the highest readings worldwide:\n- Shinjuku, Japan: AQI 70, /);
+    assert.match(tokyo, /\nStations matching the question first, then the highest readings worldwide:\n- Shinjuku, Japan: AQI 70, [^\n]* \(near Tokyo\)\n- HighStation11, Nepal: AQI 411, [^\n]*(?! \(near Tokyo\))/);
+    assert.doesNotMatch(tokyo, /HighStation11[^\n]*\(near Tokyo\)/);
 
     // A country or adjacent subnational qualifier disambiguates multi-country city names.
     const londonCa = buildAirQuality(feed, input('What is the air quality in London, Canada?'))!;
