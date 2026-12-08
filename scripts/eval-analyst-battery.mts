@@ -21,10 +21,14 @@
 //   --answer-model <id>   sets LLM_REASONING_MODEL for answer mode.
 //   --out <file>          write one JSON row per question.
 //   --pool <count>        questions in flight at once (default 4).
-//   --drop-keys <regex>   answer a single-key Redis read of a matching key as
-//                         a miss. A dataset block then takes its "did not
-//                         load" path (every key dropped) or its partial path
-//                         (one key of several), so those can be judged too.
+//   --drop-keys <regex>   answer a Redis read of a matching key as a miss,
+//                         alone or inside a pipeline. A dataset block then
+//                         takes its "did not load" path (every key dropped)
+//                         or its partial path (one key of several), so those
+//                         can be judged too.
+//   --stall-keys <regex>  hold a Redis read of a matching key for 4 seconds.
+//                         A block that runs a handler then runs out of its
+//                         3 second budget and takes its "did not load" path.
 //
 // Production Redis is read-only here. Every Upstash request passes a guard
 // that forwards read commands and answers a write locally without sending it.
@@ -80,6 +84,7 @@ const { values } = parseArgs({
     out: { type: 'string' },
     pool: { type: 'string', default: '4' },
     'drop-keys': { type: 'string' },
+    'stall-keys': { type: 'string' },
   },
 });
 if (values.mode !== 'route' && values.mode !== 'answer') throw new Error('--mode must be route or answer');
@@ -107,7 +112,10 @@ const READ_COMMANDS = new Set(['GET', 'MGET', 'SMEMBERS', 'SISMEMBER', 'ZRANGE',
 const ROUTE_CACHE_MARK = 'chat-analyst:data-route:';
 const ROUTER_PROMPT_MARK = 'You route a question to World Monitor data tools';
 const dropKeys = values['drop-keys'] ? new RegExp(values['drop-keys']) : null;
+const stallKeys = values['stall-keys'] ? new RegExp(values['stall-keys']) : null;
+const STALL_MS = 4_000;
 let droppedReads = 0;
+let stalledReads = 0;
 const realFetch = globalThis.fetch;
 let blockedWrites = 0;
 const routerCallMs: number[] = [];
@@ -130,13 +138,32 @@ globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
         droppedReads += 1;
         return localReply({ result: null });
       }
+      if (stallKeys?.test(key)) {
+        stalledReads += 1;
+        await new Promise((done) => setTimeout(done, STALL_MS));
+      }
       return key.includes(ROUTE_CACHE_MARK) ? localReply({ result: null }) : realFetch(input, init);
     }
     if (path === '' || path === '/' || path.startsWith('/pipeline')) {
       const parsed = JSON.parse((await bodyText()) || '[]');
       const commands: unknown[][] = Array.isArray(parsed[0]) ? parsed : [parsed];
       const readOnly = commands.every((c) => READ_COMMANDS.has(String(c[0]).toUpperCase()));
-      if (readOnly && !JSON.stringify(commands).includes(ROUTE_CACHE_MARK)) return realFetch(input, init);
+      if (readOnly && !JSON.stringify(commands).includes(ROUTE_CACHE_MARK)) {
+        // A command reads the key in its second position.
+        const dropped = commands.map((c) => dropKeys?.test(String(c[1])) === true);
+        if (stallKeys && commands.some((c) => stallKeys.test(String(c[1])))) {
+          stalledReads += 1;
+          await new Promise((done) => setTimeout(done, STALL_MS));
+        }
+        if (!dropped.includes(true)) return realFetch(input, init);
+        droppedReads += dropped.filter(Boolean).length;
+        const res = await realFetch(input, init);
+        if (!res.ok) return res;
+        const replies = await res.json();
+        return localReply(Array.isArray(parsed[0])
+          ? (replies as unknown[]).map((reply, i) => (dropped[i] ? { result: null } : reply))
+          : { result: null });
+      }
       if (!readOnly) blockedWrites += 1;
       // A quota INCR answers 1 so a quota-gated read path still runs.
       const replies = commands.map((c) => ({ result: /^(INCR|EXPIRE|DECR)$/i.test(String(c[0])) ? 1 : null }));
@@ -380,6 +407,7 @@ const promptChars = out.map((r) => r.promptChars as number);
 console.log(`Prompt size: p50 ${quantile(promptChars, 0.5)} chars, max ${Math.max(...promptChars)} chars`);
 console.log(`Redis writes answered locally and not sent: ${blockedWrites}`);
 if (dropKeys) console.log(`Redis reads answered as a miss by --drop-keys: ${droppedReads}`);
+if (stallKeys) console.log(`Redis reads held for ${STALL_MS} ms by --stall-keys: ${stalledReads}`);
 
 if (values.out) writeFileSync(values.out, `${JSON.stringify(out, null, 2)}\n`);
 

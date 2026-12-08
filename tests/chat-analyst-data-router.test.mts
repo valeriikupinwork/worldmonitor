@@ -46,6 +46,7 @@ import {
   routingQuestion,
   type DatasetBuildInput,
   type DatasetRead,
+  type DatasetSourceInput,
 } from '../server/worldmonitor/intelligence/v1/chat-analyst-datasets.ts';
 import { assembleAnalystContext, resolveQuestionScope } from '../server/worldmonitor/intelligence/v1/chat-analyst-context.ts';
 import { buildAnalystUserTurn } from '../server/worldmonitor/intelligence/v1/chat-analyst-prompt.ts';
@@ -56,7 +57,7 @@ import { policyRateRows } from '../scripts/seed-bis-data.mjs';
 
 const snapshot = JSON.parse(
   readFileSync(new URL('./fixtures/analyst-data-tools-snapshot.json', import.meta.url), 'utf8'),
-) as { capturedAt: number; keys: Record<string, any> };
+) as { capturedAt: number; keys: Record<string, any>; computed: Record<string, any> };
 const battery = JSON.parse(
   readFileSync(new URL('./fixtures/analyst-battery.json', import.meta.url), 'utf8'),
 ) as { questions: Array<{ id: string; q: string; class: string; blocks?: string[]; pick?: string[]; tool?: string }> };
@@ -72,6 +73,11 @@ function input(question: string, overrides: Partial<DatasetBuildInput> = {}): Da
     fetchedAt: snapshot.capturedAt,
     ...overrides,
   };
+}
+
+function sourceInput(question: string): DatasetSourceInput {
+  const { scope, question: normalized, nowMs } = input(question);
+  return { scope, question: normalized, nowMs };
 }
 
 const snapshotRead = async (key: string): Promise<DatasetRead> => (key in snapshot.keys
@@ -184,10 +190,35 @@ const picks = (...tools: Array<[string, ...string[]]>) => JSON.stringify({ tools
 // ── The tool list ────────────────────────────────────────────────────────────
 
 describe('analyst data tool list', () => {
-  const mcpTools = new Map(TOOL_REGISTRY.map((tool) => [tool.name, tool as { name: string; _cacheKeys?: readonly string[] }]));
-  // Keys a block reads that its MCP tool serves through an RPC instead of the cache.
+  const mcpTools = new Map(TOOL_REGISTRY.map((tool) => [tool.name, tool as { name: string; _cacheKeys?: readonly string[]; _coverageKeys?: readonly string[] }]));
+  // Keys a block reads that its MCP tool does not list: the tool answers
+  // through an RPC handler that reads them, or the block reads a smaller or
+  // fuller key than the tool does.
   const KEYS_OUTSIDE_THE_MCP_CACHE: Readonly<Record<string, readonly string[]>> = {
     get_economic_data: ['economic:bis:policy:v1'],
+    // The four keys the get-gold-intelligence handler reads.
+    get_gold_intelligence: ['market:gold-extended:v1', 'market:gold-cb-reserves:v1', 'market:gold-etf-flows:v1', 'market:cot:v1'],
+    // The tool covers one country. The FAO world index is here so a question about another country has a figure to stand on.
+    get_consumer_prices: ['economic:fao-ffpi:v1'],
+    // The keys the get-tariff-trends handler reads: the reporter list, then one series per reporter.
+    get_tariff_averages: ['trade:tariffs:v2:index', 'trade:tariffs:v2:840', 'trade:tariffs:v2:156'],
+    // The exporter series has no importer's own total. The JODI report does.
+    get_oil_trade_series: ['energy:jodi-oil:v1:IN'],
+    // The manifest names the slot. The handler reads the shard for that slot.
+    get_chokepoint_dependencies: [
+      'supply-chain:chokepoint-dependencies:v1:slot:0:chokepoint:malacca_strait',
+      'supply-chain:chokepoint-dependencies:v1:slot:1:chokepoint:malacca_strait',
+    ],
+    // The tool reads the 1.5 MB event list. The block reads the subset the dashboard boots with.
+    get_conflict_events: ['conflict:ucdp-events-bootstrap:v1'],
+    // The tool's key has places and counts and no headline.
+    get_positive_events: ['news:digest:v1:happy:en'],
+  };
+  // The question each block names its keys from, for a block that reads one key per place.
+  const KEY_QUESTION: Readonly<Record<string, string>> = {
+    get_tariff_averages: 'What tariff does the US charge on imports from China?',
+    get_oil_trade_series: 'How much crude oil does India import?',
+    get_chokepoint_dependencies: 'Which countries depend most on the Strait of Malacca?',
   };
 
   it('names only tools the MCP server has', () => {
@@ -197,10 +228,13 @@ describe('analyst data tool list', () => {
 
   it('reads, for each new block, keys its MCP tool reads', () => {
     for (const tool of ANALYST_DATA_TOOLS) {
-      const served = new Set([...(mcpTools.get(tool.tool)?._cacheKeys ?? []), ...(KEYS_OUTSIDE_THE_MCP_CACHE[tool.tool] ?? [])]);
+      const mcp = mcpTools.get(tool.tool);
+      const served = new Set([...(mcp?._cacheKeys ?? []), ...(mcp?._coverageKeys ?? []), ...(KEYS_OUTSIDE_THE_MCP_CACHE[tool.tool] ?? [])]);
       for (const def of Object.values(tool.datasets)) {
         if (!ROUTER_BLOCKS.includes(def)) continue;
-        for (const key of def.keys(snapshot.capturedAt).flat()) assert.ok(served.has(key), `${tool.tool} does not serve ${key} (block ${def.id})`);
+        const keys = def.keys(snapshot.capturedAt, sourceInput(KEY_QUESTION[tool.tool] ?? 'What is going on worldwide?')).flat();
+        for (const key of keys) assert.ok(served.has(key), `${tool.tool} does not serve ${key} (block ${def.id})`);
+        for (const key of KEYS_OUTSIDE_THE_MCP_CACHE[tool.tool] ?? []) assert.ok(keys.includes(key), `${def.id} no longer reads ${key}`);
       }
     }
   });
@@ -231,8 +265,10 @@ describe('analyst data tool list', () => {
       for (const id of item.blocks ?? []) assert.ok(blockIds.has(id), `${item.id}: no block "${id}"`);
       for (const tool of item.pick ?? []) assert.ok(toolNames.has(tool), `${item.id}: no tool "${tool}"`);
     }
-    assert.equal(battery.questions.filter((item) => item.class === 'paraphrase').length, 34);
-    assert.ok(battery.questions.filter((item) => item.class === 'control').length >= 10);
+    assert.equal(battery.questions.filter((item) => item.class === 'paraphrase').length, 58);
+    assert.ok(battery.questions.filter((item) => item.class === 'control').length >= 16);
+    // #12114: every question that only an MCP tool answered now names a block.
+    assert.deepEqual(battery.questions.filter((item) => item.class === 'gap' && !item.blocks?.length).map((item) => item.id), []);
   });
 });
 
@@ -1183,15 +1219,23 @@ describe('router-only blocks: size and sanitizing', () => {
     'What about the United States, India and Egypt?',
     'Bay of Bengal Baltic Dry Index Lake Mead Bank of England container',
     'Sudan, Chad, Japan and Turkey: unemployment, CES, Fukushima',
+    'Japan, China and Myanmar: the Strait of Malacca, cobalt and wheat',
   ];
+  // What each block's handler call returns, for the blocks that run one.
+  const COMPUTED: Readonly<Record<string, unknown>> = {
+    goodNews: new Set<string>(),
+    energyShock: snapshot.computed.energyShock,
+    keywordSpikes: { result: snapshot.computed.keywordSpikes.result, takedowns: new Set<string>() },
+  };
 
   it('every block builds from the snapshot under the size cap, with no unrendered value', async () => {
-    assert.equal(ROUTER_BLOCKS.length, 16);
+    assert.equal(ROUTER_BLOCKS.length, 28);
+    assert.deepEqual(ROUTER_BLOCKS.filter((def) => def.compute).map((def) => def.id).sort(), Object.keys(COMPUTED).sort());
     for (const question of QUESTIONS) {
-      const scope = resolveQuestionScope(question, question);
       for (const def of ROUTER_BLOCKS) {
-        const payloads = await Promise.all(def.keys(snapshot.capturedAt).flat().map(async (key) => (await snapshotRead(key)).data));
-        const body = def.build(payloads, { scope: scope.scoped ? scope.scope : null, question: ` ${normalizePhrase(question)} `, nowMs: snapshot.capturedAt, fetchedAt: snapshot.capturedAt });
+        const payloads = await Promise.all(def.keys(snapshot.capturedAt, sourceInput(question)).flat().map(async (key) => (await snapshotRead(key)).data));
+        if (def.compute) payloads.push(structuredClone(COMPUTED[def.id]));
+        const body = def.build(payloads, input(question));
         assert.ok(body, `${def.id} did not build for "${question}"`);
         assert.ok(body.length <= MAX_DATASET_BLOCK_CHARS, `${def.id}: ${body.length} chars for "${question}"`);
         assert.doesNotMatch(body, /\bundefined\b|\bNaN\b|\[object Object\]|\bnull\b/, `${def.id} for "${question}"`);
