@@ -683,6 +683,66 @@ describe('router-only blocks from a production snapshot', () => {
     assert.match(scoped, /\nIn [^\n]*: 2 stations \(moderate 2\)\. Stations matching the question first, then the highest readings:\n- Maiden Lane, London: AQI 60, [^\n]*\n- Leeds Centre: AQI 90, /);
   });
 
+  it('air quality: a named city resolves to coordinates and matches nearby stations regardless of label or four-letter length (#12122)', () => {
+    const geoStation = (city: string, country_code: string, lat: number, lng: number, aqi: number) =>
+      ({ city, country_code, lat, lng, aqi, pm25: aqi / 2, risk_level: aqi >= 150 ? 'unhealthy' : 'moderate' });
+    const filler = Array.from({ length: 12 }, (_, i) =>
+      geoStation(`HighStation${i}`, 'NP', 27.7 + i * 0.01, 85.3, 400 + i));
+    const feed = {
+      stations: [
+        ...filler,
+        geoStation('Almaty Arena', 'KZ', 43.26, 76.82, 263),
+        geoStation('Almaty 2 t/zh vokzaly', 'KZ', 43.27, 76.94, 78),
+        geoStation('Astana Center', 'KZ', 51.16, 71.47, 190),
+        geoStation('Bern-Bollwerk', 'CH', 46.95, 7.44, 45),
+        geoStation('Bonn', 'DE', 50.73, 7.1, 52),
+        geoStation('Graz', 'AT', 47.07, 15.44, 61),
+        geoStation('Lodz', 'PL', 51.77, 19.47, 88),
+        geoStation('Reno', 'US', 39.53, -119.81, 55),
+        geoStation('Shinjuku', 'JP', 35.69, 139.7, 70),
+        geoStation('London Marylebone Road', 'GB', 51.52, -0.15, 65),
+        geoStation('London South', 'CA', 42.96, -81.25, 42),
+        geoStation('Metro Station', 'ID', -5.11, 105.31, 95),
+        geoStation('Sale Center', 'MA', 34.04, -6.82, 85),
+        geoStation('Armenia Centro', 'CO', 4.53, -75.68, 92),
+      ],
+    };
+
+    // "<City> <site>" stations below the top 10 worldwide readings are listed first; distant KZ stations are not.
+    const almaty = buildAirQuality(feed, input('What is the air quality in Almaty?'))!;
+    assert.match(almaty, /\nStations matching the question first, then the highest readings worldwide:\n- Almaty Arena, Kazakhstan: AQI 263, [^\n]*\n- Almaty 2 t\/zh vokzaly, Kazakhstan: AQI 78, [^\n]*\n- HighStation11, Nepal: AQI 411, /);
+    assert.doesNotMatch(almaty, /Astana Center/);
+
+    // Four-letter cities (including diacritics and names excluded from news-places) match by coordinates.
+    for (const [question, expected] of [
+      ['What is the air quality in Bern?', 'Bern-Bollwerk, Switzerland: AQI 45'],
+      ['What is the air quality in Bonn?', 'Bonn, Germany: AQI 52'],
+      ['What is the air quality in Graz?', 'Graz, Austria: AQI 61'],
+      ['What is the air quality in Łódź?', 'Lodz, Poland: AQI 88'],
+      ['What is the air quality in Reno?', 'Reno, United States: AQI 55'],
+    ]) {
+      const text = buildAirQuality(feed, input(question))!;
+      assert.match(text, new RegExp(`\\nStations matching the question first, then the highest readings worldwide:\\n- ${expected}, `), question);
+    }
+
+    // A station named after a neighborhood still matches its city by coordinates.
+    const tokyo = buildAirQuality(feed, input('What is the air quality in Tokyo?'))!;
+    assert.match(tokyo, /\nStations matching the question first, then the highest readings worldwide:\n- Shinjuku, Japan: AQI 70, /);
+
+    // A country scope disambiguates multi-country city names.
+    const londonCa = buildAirQuality(feed, input('What is the air quality in London, Canada?'))!;
+    assert.match(londonCa, /\nIn Canada: 1 stations [^\n]*Stations matching the question first, then the highest readings:\n- London South: AQI 42, /);
+    assert.doesNotMatch(londonCa, /Marylebone/);
+
+    // Plain English words ("metro", "sale") and country names ("Armenia") do not trigger city matches.
+    const metro = buildAirQuality(feed, input('How is air quality in metro areas today?'))!;
+    assert.match(metro, /\nHighest readings worldwide:\n- HighStation11, Nepal: AQI 411, /);
+    const sale = buildAirQuality(feed, input('Are air purifiers on sale today?'))!;
+    assert.match(sale, /\nHighest readings worldwide:\n- HighStation11, Nepal: AQI 411, /);
+    const armenia = buildAirQuality(feed, input('What is the air quality in Armenia?'))!;
+    assert.match(armenia, /No station in the feed is in Armenia\.$/);
+  });
+
   it('reservoir levels: named and in-scope reservoirs first, and a country with none says so', () => {
     const mead = buildReservoirLevels(payload('climate:reservoir-levels:v1'), input('Is Lake Mead still dropping?'))!;
     assert.match(mead, /It is a level in metres, not a stored volume or a percent full/);
