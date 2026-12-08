@@ -315,6 +315,8 @@ describe('#12114 blocks from a production snapshot', () => {
     assert.match(body, /India, its own report to JODI for 2026-03: crude oil imports 4,497 kb\/d, crude exports not reported, crude production 556 kb\/d/);
     assert.match(body, /Crude that India declared importing from the exporters in the series, by supplier, from UN Comtrade: Russia 2,080 kb\/d \(2026-08\), Saudi Arabia 326 kb\/d \(2026-08\)\./);
     assert.match(body, /Do not add these into a total for India/);
+    // Left to the model, India's import share came out as "over 88% of its refinery intake" in 3 of 4 answers. It is 81%.
+    assert.match(body, /refinery intake 5,569 kb\/d\. Crude imports equal 81% of refinery intake\./);
 
     // A country that reports both sides gets the difference, so imports above exports are not read as a net exporter.
     const usa = payload('energy:jodi-oil:v1:IN');
