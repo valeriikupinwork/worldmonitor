@@ -664,8 +664,21 @@ describe("Resend webhook tag-based batch broadcast routing (#12158)", () => {
     expect(resOpened.status).toBe(200);
 
     const events = await t.run((ctx) => ctx.db.query("broadcastEvents").collect());
-    expect(events).toHaveLength(5);
-    expect(events.every((e) => e.broadcastId === "wave_batch_1")).toBe(true);
+    // Transient soft bounces are routed to emailSoftBounces only so they cannot trip
+    // the hard-bounce kill gate; only delivered, hard bounce, complaint, and open land here.
+    expect(events).toHaveLength(4);
+    expect(events.every((e) => e.broadcastId === "batch_wave:wave_batch_1")).toBe(true);
+    expect(events.filter((e) => e.eventType === "email.bounced")).toHaveLength(1);
+
+    const killGateStats = await t.action(internal.broadcast.metrics.getKillGateStats, {
+      broadcastId: "batch_wave:wave_batch_1",
+    });
+    expect(killGateStats).toEqual({
+      broadcastId: "batch_wave:wave_batch_1",
+      delivered: 1,
+      bounced: 1,
+      complained: 1,
+    });
 
     const suppressions = await t.run((ctx) => ctx.db.query("emailSuppressions").collect());
     expect(
@@ -678,6 +691,65 @@ describe("Resend webhook tag-based batch broadcast routing (#12158)", () => {
     const softStrikes = await t.run((ctx) => ctx.db.query("emailSoftBounces").collect());
     expect(softStrikes).toHaveLength(1);
     expect(softStrikes[0]?.normalizedEmail).toBe("softbounce@acme.io");
+  });
+
+  test("excludes Transient, Undetermined, and content-caused bounces from wave kill-gate counters", async () => {
+    const t = setup();
+    await post(
+      t,
+      {
+        type: "email.bounced",
+        created_at: "2023-11-14T22:13:20.000Z",
+        data: {
+          email_id: "e_soft_1",
+          to: ["deferred1@acme.io"],
+          bounce: { type: "Transient", subType: "MailboxFull" },
+          tags: { wave_id: "wave_soft_only" },
+        },
+      },
+      "msg_soft_only_1",
+    );
+    await post(
+      t,
+      {
+        type: "email.bounced",
+        created_at: "2023-11-14T22:13:21.000Z",
+        data: {
+          email_id: "e_soft_2",
+          to: ["deferred2@acme.io"],
+          bounce: { type: "Undetermined", subType: "Undetermined" },
+          tags: { wave_id: "wave_soft_only" },
+        },
+      },
+      "msg_soft_only_2",
+    );
+    await post(
+      t,
+      {
+        type: "email.bounced",
+        created_at: "2023-11-14T22:13:22.000Z",
+        data: {
+          email_id: "e_soft_3",
+          to: ["content@acme.io"],
+          bounce: { type: "Transient", subType: "ContentRejected" },
+          tags: { wave_id: "wave_soft_only" },
+        },
+      },
+      "msg_soft_only_3",
+    );
+
+    const killGateStats = await t.action(internal.broadcast.metrics.getKillGateStats, {
+      broadcastId: "batch_wave:wave_soft_only",
+    });
+    expect(killGateStats).toEqual({
+      broadcastId: "batch_wave:wave_soft_only",
+      delivered: 0,
+      bounced: 0,
+      complained: 0,
+    });
+
+    const softStrikes = await t.run((ctx) => ctx.db.query("emailSoftBounces").collect());
+    expect(softStrikes).toHaveLength(2);
   });
 
   test("prefers explicit data.broadcast_id over tags.wave_id when both are present", async () => {

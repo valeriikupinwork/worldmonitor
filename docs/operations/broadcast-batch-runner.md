@@ -19,7 +19,7 @@ Marketing broadcasts default to `WorldMonitor <news@mail.worldmonitor.app>` (ove
    - `CONVEX_SITE_URL` (`https://...`)
    - Optional: `BROADCAST_FROM_EMAIL` (defaults to `WorldMonitor <news@mail.worldmonitor.app>`)
 5. Confirm Resend webhook delivery to `/resend-webhook` is enabled for `email.delivered`, `email.bounced`, `email.complained`, `email.opened`, `email.clicked`, `email.delivery_delayed`, `email.suppressed`, `email.failed`, and (while legacy Resend Marketing opt-outs remain possible) `contact.updated`. Verify a signed test event lands in `broadcastEvents` before relying on the mid-wave kill gate, and confirm a new Resend opt-out records in `emailSuppressions` and is excluded from dry runs.
-6. Before the first live canary, complete a one-time import of existing Resend Marketing opt-outs into Convex `emailSuppressions` (`reason: "unsubscribe"`) and verify a previously unsubscribed address is excluded by dry-run.
+6. Before the first live canary, complete a one-time import of existing Resend Marketing opt-outs into Convex `emailSuppressions` with `reason: "unsubscribe"`: export globally unsubscribed contacts from Resend Dashboard -> **Audiences / Contacts** (filtered to `unsubscribed = true`) and record each address via `npx convex run --prod emailSuppressions:suppress '{"email": "<address>", "reason": "unsubscribe", "source": "resend-marketing-optout-import"}'`. Do **not** use `scripts/import-bounced-emails.mjs` or `reason: "bounce"`, because `bounce` blocks transactional mail. After importing, verify a previously unsubscribed address is excluded by dry-run.
 
 ## 2. Dry-Run Preview (Default Mode)
 
@@ -66,7 +66,7 @@ Confirm all five checks on the canary before sending larger waves or cancelling 
 
 1. **Sender & Auth**: Received message shows `From: news@mail.worldmonitor.app`, `Reply-To: support@worldmonitor.app`, and SPF/DKIM/DMARC `PASS`.
 2. **One-Click Unsubscribe**: Message carries `List-Unsubscribe` and `List-Unsubscribe-Post: List-Unsubscribe=One-Click`. `GET /email/unsubscribe?t=...` renders the confirmation page without mutating `emailSuppressions`; `POST /email/unsubscribe?t=...` records a `reason: "unsubscribe"` row in `emailSuppressions`. Verify the token contains no email PII.
-3. **Webhook Telemetry**: `broadcast/metrics:getBroadcastStats` for `broadcastId: "q2_2026_canary"` reports `delivered`, `bounced`, `complained`, `opened`, and `clicked` counts populated via `tags.wave_id`.
+3. **Webhook Telemetry**: `broadcast/metrics:getBroadcastStats` for `broadcastId: "batch_wave:q2_2026_canary"` reports `delivered`, `bounced`, `complained`, `opened`, and `clicked` counts populated via `tags.wave_id` (namespaced under `batch_wave:` separately from legacy Resend `broadcast_id`s).
 4. **Kill Gate Health**: Canary bounce rate is `< 4%` and complaint rate is `< 0.08%`.
 5. **Transactional Headroom**: Concurrent transactional emails (`noreply@worldmonitor.app`) experience zero elevated 429 failures while the batch wave runs (enforced by `<= 3 req/s` pacing floor).
 
@@ -89,10 +89,11 @@ Confirm all five checks on the canary before sending larger waves or cancelling 
   npx convex run --prod broadcast/batchRunner:resumeBatchBroadcast '{"runId": "<runId>", "dryRun": false}'
   ```
 - **Single active wave**: only one batch broadcast wave may run globally across all campaigns at a time so concurrent pacers cannot exceed the `<= 3 req/s` Resend headroom budget. Starting or resuming another wave while one is `queued`, `sending`, or `paused` is rejected.
-- **Resume after `needs_reconciliation`**: if `getBatchBroadcastStatus` reports `needsReconciliation: true` (or resume returns `needs_reconciliation:...`), inspect `failedChunk.idempotencyKey` and `failedChunk.failedIdempotencyKey` (when a bisect sub-slice failed) in Resend Logs first:
-  - Pass `"reconciledChunkResolution": "already_sent"` if Resend accepted every remaining recipient in the failed chunk.
-  - Pass `"reconciledChunkResolution": "not_sent"` if Resend never accepted any remaining recipient in the failed chunk (for example, after a `rejection_circuit_breaker` halt caused by an unverified domain or quota error).
-  - Pass `"reconciledChunkResolution": {"sentEmails": [...], "notSentEmails": [...]}` for mixed outcomes, accounting for every remaining recipient in `failedChunk` with no overlap; `sentEmails` are stamped and `notSentEmails` are requeued under a fresh idempotency key.
+- **Resume after `needs_reconciliation` (or explicit resolution of a dispatched pending chunk)**: if `getBatchBroadcastStatus` reports `needsReconciliation: true` or `hasPendingDispatchedChunk: true` (or resume returns `needs_reconciliation:...`), inspect `failedChunk.idempotencyKey` / `failedChunk.failedIdempotencyKey` (or the pending chunk key) in Resend Logs first:
+  - Pass `"reconciledChunkResolution": "already_sent"` if Resend accepted every remaining recipient in the chunk.
+  - Pass `"reconciledChunkResolution": "not_sent"` if Resend never accepted any remaining recipient in the chunk (for example, after a `rejection_circuit_breaker` halt or shared validation error).
+  - Pass `"reconciledChunkResolution": {"sentEmails": [...], "notSentEmails": [...]}` for mixed outcomes, accounting for every remaining recipient in the chunk with no overlap; for `failed`/`stopped` runs, `sentEmails` are stamped and `notSentEmails` are requeued under a fresh idempotency key.
+  - **Killed runs**: reconciling a `killed` run settles its dispatched chunk and stamps confirmed sends (`"already_sent"` or `sentEmails`), clears the chunk without requeueing `notSentEmails`, and leaves the run permanently `killed` (`resumed: false`, `reason: "killed_reconciled:..."`). After investigating the kill-gate cause, start a new wave for the same `campaignId` with a fresh `waveId` so eligible unsent recipients are selected while confirmed sends are skipped.
 
 ## 5. Downgrading / Cancelling Resend Marketing Broadcasts
 

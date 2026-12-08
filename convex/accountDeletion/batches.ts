@@ -708,7 +708,7 @@ async function scrubBatchBroadcastChunks(
   budget: number,
   resetScrub: boolean,
 ): Promise<{ writes: number; done: boolean }> {
-  const status = resetScrub
+  let status = resetScrub
     ? "pending"
     : (deletion.batchBroadcastChunkScrubStatus ?? "pending");
   if (status === "done") {
@@ -718,59 +718,105 @@ async function scrubBatchBroadcastChunks(
     return { writes: 0, done: false };
   }
 
-  const cursor = resetScrub ? null : (deletion.batchBroadcastChunkScrubCursor ?? null);
+  let cursor = resetScrub ? null : (deletion.batchBroadcastChunkScrubCursor ?? null);
   let writes = 0;
 
-  // Convex allows one .paginate() call per mutation. Traverse `pending` then
-  // `failed` chunks to exhaustion using persisted cursor state on accountDeletions
-  // so arbitrarily large chunk tables never leave recipients behind.
-  const page = await ctx.db
-    .query("batchBroadcastChunks")
-    .withIndex("by_status", (q) => q.eq("status", status))
-    .paginate({ cursor, numItems: BATCH_BROADCAST_CHUNK_SCAN_LIMIT });
-
-  for (const chunk of page.page) {
-    const filtered = chunk.recipients.filter(
-      (r) => r.targetId !== deletion.userId && (!email || r.normalizedEmail !== email),
-    );
-    if (filtered.length !== chunk.recipients.length) {
-      if (writes >= budget) {
-        // Leave cursor unadvanced so the next batch finishes the remaining chunks on this page.
-        return { writes, done: false };
+  // Fast path: when <= BATCH_BROADCAST_CHUNK_SCAN_LIMIT rows exist in a status
+  // (the normal case: zero or a handful of active/failed chunks), scrub both
+  // statuses in a single pass with zero cursor writes. When a status exceeds
+  // BATCH_BROADCAST_CHUNK_SCAN_LIMIT (or already has a persisted cursor), switch
+  // to one .paginate() page per mutation until both indexes are exhausted.
+  while (status === "pending" || status === "failed") {
+    const activeStatus = status;
+    if (cursor === null) {
+      const probe = await ctx.db
+        .query("batchBroadcastChunks")
+        .withIndex("by_status", (q) => q.eq("status", activeStatus))
+        .take(BATCH_BROADCAST_CHUNK_SCAN_LIMIT + 1);
+      if (probe.length <= BATCH_BROADCAST_CHUNK_SCAN_LIMIT) {
+        for (const chunk of probe) {
+          const filtered = chunk.recipients.filter(
+            (r) => r.targetId !== deletion.userId && (!email || r.normalizedEmail !== email),
+          );
+          if (filtered.length !== chunk.recipients.length) {
+            if (writes >= budget) {
+              return { writes, done: false };
+            }
+            await ctx.db.patch(chunk._id, {
+              recipients: filtered,
+              ...(chunk.dispatchedAt !== undefined ? { scrubbedAfterDispatch: true } : {}),
+            });
+            writes += 1;
+          }
+        }
+        if (activeStatus === "pending") {
+          status = "failed";
+          continue;
+        }
+        if (deletion.batchBroadcastChunkScrubStatus !== undefined) {
+          if (writes >= budget) {
+            return { writes, done: false };
+          }
+          await ctx.db.patch(deletion._id, {
+            batchBroadcastChunkScrubStatus: "done",
+            batchBroadcastChunkScrubCursor: undefined,
+          });
+          writes += 1;
+        }
+        return { writes, done: true };
       }
-      await ctx.db.patch(chunk._id, {
-        recipients: filtered,
-        ...(chunk.dispatchedAt !== undefined ? { scrubbedAfterDispatch: true } : {}),
-      });
-      writes += 1;
     }
-  }
 
-  if (writes >= budget) {
-    return { writes, done: false };
-  }
+    const page = await ctx.db
+      .query("batchBroadcastChunks")
+      .withIndex("by_status", (q) => q.eq("status", activeStatus))
+      .paginate({ cursor, numItems: BATCH_BROADCAST_CHUNK_SCAN_LIMIT });
 
-  if (!page.isDone) {
+    for (const chunk of page.page) {
+      const filtered = chunk.recipients.filter(
+        (r) => r.targetId !== deletion.userId && (!email || r.normalizedEmail !== email),
+      );
+      if (filtered.length !== chunk.recipients.length) {
+        if (writes >= budget) {
+          // Leave cursor unadvanced so the next batch finishes the remaining chunks on this page.
+          return { writes, done: false };
+        }
+        await ctx.db.patch(chunk._id, {
+          recipients: filtered,
+          ...(chunk.dispatchedAt !== undefined ? { scrubbedAfterDispatch: true } : {}),
+        });
+        writes += 1;
+      }
+    }
+
+    if (writes >= budget) {
+      return { writes, done: false };
+    }
+
+    if (!page.isDone) {
+      await ctx.db.patch(deletion._id, {
+        batchBroadcastChunkScrubStatus: activeStatus,
+        batchBroadcastChunkScrubCursor: page.continueCursor,
+      });
+      return { writes: writes + 1, done: false };
+    }
+
+    if (activeStatus === "pending") {
+      await ctx.db.patch(deletion._id, {
+        batchBroadcastChunkScrubStatus: "failed",
+        batchBroadcastChunkScrubCursor: undefined,
+      });
+      return { writes: writes + 1, done: false };
+    }
+
     await ctx.db.patch(deletion._id, {
-      batchBroadcastChunkScrubStatus: status,
-      batchBroadcastChunkScrubCursor: page.continueCursor,
-    });
-    return { writes: writes + 1, done: false };
-  }
-
-  if (status === "pending") {
-    await ctx.db.patch(deletion._id, {
-      batchBroadcastChunkScrubStatus: "failed",
+      batchBroadcastChunkScrubStatus: "done",
       batchBroadcastChunkScrubCursor: undefined,
     });
-    return { writes: writes + 1, done: false };
+    return { writes: writes + 1, done: true };
   }
 
-  await ctx.db.patch(deletion._id, {
-    batchBroadcastChunkScrubStatus: "done",
-    batchBroadcastChunkScrubCursor: undefined,
-  });
-  return { writes: writes + 1, done: true };
+  return { writes, done: true };
 }
 
 async function eraseEmailKeyed(

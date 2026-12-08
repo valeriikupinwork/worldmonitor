@@ -381,6 +381,49 @@ describe("sendChunkWithBisect", () => {
     expect(result.withdrawn).toBe(true);
     expect(result.withdrawalReason).toBe("recipients_changed");
   });
+
+  test("anchors pacer spacing to actual POST start after a slow onBeforeFirstSend claim", async () => {
+    let clock = 0;
+    const postStarts: number[] = [];
+    const pacer = new BatchPacer({
+      pacingMs: MIN_BATCH_PACING_MS,
+      now: () => clock,
+      sleep: async (ms) => {
+        clock += ms;
+      },
+    });
+    const transport: BroadcastBatchTransport = {
+      name: "post-start-clock-mock",
+      maxBatchSize: 100,
+      async sendBatch(messages) {
+        postStarts.push(clock);
+        return { status: "sent", ids: messages.map((_, i) => `ok_${i}`) };
+      },
+    };
+
+    // Chunk 1 has a slow 320ms dispatch claim; chunks 2..4 have fast 0ms claims.
+    for (let i = 0; i < 4; i++) {
+      await sendChunkWithBisect({
+        transport,
+        messages: [makeMessage(`u${i}@acme.io`)],
+        baseIdempotencyKey: `wm-batch:pace:${i}`,
+        pacer,
+        onBeforeFirstSend: async () => {
+          if (i === 0) clock += 320;
+          return "active";
+        },
+      });
+    }
+
+    expect(postStarts).toEqual([
+      320,
+      320 + MIN_BATCH_PACING_MS,
+      320 + 2 * MIN_BATCH_PACING_MS,
+      320 + 3 * MIN_BATCH_PACING_MS,
+    ]);
+    // 4th POST must start strictly > 1000ms after the 1st POST (>= 3 * 334 = 1002ms).
+    expect(postStarts[3]! - postStarts[0]!).toBeGreaterThanOrEqual(3 * MIN_BATCH_PACING_MS);
+  });
 });
 
 describe("isRecipientValidationError", () => {

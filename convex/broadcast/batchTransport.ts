@@ -69,6 +69,16 @@ export function sanitizeResendTagValue(raw: string): string {
   return cleaned.length > 0 ? cleaned : "unknown";
 }
 
+export const BATCH_WAVE_METRIC_PREFIX = "batch_wave:";
+
+/** Namespace self-managed `/emails/batch` wave metrics separately from legacy Resend `broadcast_id`s. */
+export function batchWaveMetricId(waveId: string): string {
+  const raw = waveId.startsWith(BATCH_WAVE_METRIC_PREFIX)
+    ? waveId.slice(BATCH_WAVE_METRIC_PREFIX.length)
+    : waveId;
+  return `${BATCH_WAVE_METRIC_PREFIX}${sanitizeResendTagValue(raw)}`;
+}
+
 export function buildChunkIdempotencyKey(runId: string, chunkIndex: number): string {
   return `wm-batch:${runId}:${chunkIndex}`;
 }
@@ -303,6 +313,11 @@ export class BatchPacer {
     this.lastCallAt = this.now();
     return waited;
   }
+
+  /** Record the actual moment an HTTP send begins (e.g. after a slow dispatch claim). */
+  recordSendStart(): void {
+    this.lastCallAt = this.now();
+  }
 }
 
 export type SentBatchRecipient = {
@@ -429,6 +444,9 @@ export async function sendChunkWithBisect(args: {
       }
     }
 
+    // Anchor the spacing window to the actual POST start (after any slow dispatch
+    // claim mutation) so consecutive POST starts always stay >= intervalMs apart.
+    pacer?.recordSendStart();
     attempts++;
 
     try {

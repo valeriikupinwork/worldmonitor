@@ -3,6 +3,7 @@ import { internal } from "./_generated/api";
 import { requireEnv } from "./lib/env";
 import { verifySvixSignature } from "./lib/svixVerify";
 import { BROADCAST_TRACKED_EVENT_TYPES } from "./broadcast/metrics";
+import { batchWaveMetricId } from "./broadcast/batchTransport";
 import {
   isEngagementEventType,
   readBroadcastWaveIdTag,
@@ -204,8 +205,16 @@ export const resendWebhookHandler = httpAction(async (ctx, request) => {
   // `/emails/batch` waves) into `broadcastEvents` for kill-gate decisions.
   // Idempotent on svix-id (Resend retries on 5xx and we MUST treat each
   // delivery as at-most-once).
-  const broadcastId = event.data?.broadcast_id || readBroadcastWaveIdTag(event.data?.tags) || undefined;
-  if (broadcastId && BROADCAST_TRACKED_SET.has(event.type)) {
+  // The wave kill gate reads `email.bounced` rows here as hard bounces, so
+  // skip Transient/Undetermined and content-caused bounces (which recipients
+  // can trigger via SMTP deferral or full mailboxes) and let them flow through
+  // `handleSoftBounceOrDelivery` -> `emailSoftBounces` instead.
+  const isNonHardBounce =
+    event.type === "email.bounced" && classifyBounce(event.data?.bounce) !== "hard";
+  const waveIdTag = readBroadcastWaveIdTag(event.data?.tags);
+  const broadcastId =
+    event.data?.broadcast_id || (waveIdTag ? batchWaveMetricId(waveIdTag) : undefined);
+  if (broadcastId && BROADCAST_TRACKED_SET.has(event.type) && !isNonHardBounce) {
     // svix-id is guaranteed non-null here: verifySvixSignature fails
     // (and we 401'd above) if any of svix-id / svix-timestamp /
     // svix-signature were absent. Non-null assert rather than re-guard.
