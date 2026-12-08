@@ -17,7 +17,7 @@ Marketing broadcasts default to `WorldMonitor <news@mail.worldmonitor.app>` (ove
    - `EMAIL_UNSUBSCRIBE_SECRET`
    - `CONVEX_SITE_URL` (`https://...`)
    - Optional: `BROADCAST_FROM_EMAIL` (defaults to `WorldMonitor <news@mail.worldmonitor.app>`)
-5. Confirm Resend webhook delivery to `/webhooks/resend` is enabled for `email.delivered`, `email.bounced`, `email.complained`, `email.opened`, `email.clicked`, `email.delivery_delayed`, `email.suppressed`, and `email.failed`.
+5. Confirm Resend webhook delivery to `/resend-webhook` is enabled for `email.delivered`, `email.bounced`, `email.complained`, `email.opened`, `email.clicked`, `email.delivery_delayed`, `email.suppressed`, and `email.failed`.
 
 ## 2. Dry-Run Preview (Default Mode)
 
