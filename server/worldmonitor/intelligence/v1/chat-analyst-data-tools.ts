@@ -62,6 +62,7 @@ import {
   mapChokepointDependency,
 } from '../../supply-chain/v1/_vulnerability-projection';
 import { M49_TO_WTO_CODE } from '../../trade/v1/_tradestats-tariff';
+import { EU_MEMBER_REPORTERS } from '../../trade/v1/get-bilateral-tariff';
 import { CII_RISK_SCORE_CACHE_KEYS } from '../../../_shared/cache-keys';
 import { filterRevokedUrls, readRevokedUrlSet } from '../../../_shared/digest-revocations';
 import { LASTGOOD_MAX_AGE_MS, lastGoodKey } from '../../news/v1/_lastgood';
@@ -1456,6 +1457,11 @@ export function buildGoldMarket(extended: unknown, reserves: unknown, etf: unkno
 
 const CONSUMER_PRICE_MARKET = 'AE';
 
+/** Months since year zero of a `YYYY-MM` label, so two labels can be told to be one month apart. */
+function monthIndex(label: string): number {
+  return Number(label.slice(0, 4)) * 12 + Number(label.slice(5, 7));
+}
+
 /** The FAO index is a world price of traded food commodities, not what shoppers pay in any country. */
 function faoFoodPriceLines(fao: unknown): string[] {
   const points = isRow(fao) ? rows(fao.points).filter((p) => num(p.ffpi) !== null && /^\d{4}-\d{2}$/.test(clean(p.date, 7))) : [];
@@ -1463,10 +1469,19 @@ function faoFoodPriceLines(fao: unknown): string[] {
   if (!latest) return [];
   const changes = ([['momPct', 'the month before'], ['yoyPct', 'a year earlier']] as const)
     .flatMap(([key, what]) => (isRow(fao) && num(fao[key]) !== null ? [`, ${signed(num(fao[key])!)}% on ${what}`] : []));
+  // A group level with no change beside it was read as a fall: three of four answers said every group fell.
+  const before = points[points.length - 2];
+  const monthBefore = before && monthIndex(clean(before.date, 7)) === monthIndex(clean(latest.date, 7)) - 1 ? before : null;
   const groups = ([['cereals', 'cereals'], ['oils', 'vegetable oils'], ['meat', 'meat'], ['dairy', 'dairy'], ['sugar', 'sugar']] as const)
-    .flatMap(([key, what]) => (num(latest[key]) !== null ? [`${what} ${num(latest[key])!.toFixed(1)}`] : []));
+    .flatMap(([key, what]) => {
+      const level = num(latest[key]);
+      if (level === null) return [];
+      const prior = monthBefore ? num(monthBefore[key]) : null;
+      return [`${what} ${level.toFixed(1)}${prior !== null && prior > 0 ? ` (${signed(((level - prior) / prior) * 100)}%)` : ''}`];
+    });
+  const groupLabel = monthBefore ? 'By group, index level and its change on the month before' : 'By group, index level only, with no change given';
   return [
-    `World food commodity prices, FAO Food Price Index for ${clean(latest.date, 7)}: ${num(latest.ffpi)!.toFixed(1)} (2014-2016 = 100)${changes.join('')}${groups.length ? `. By group: ${groups.join(', ')}` : ''}.`,
+    `World food commodity prices, FAO Food Price Index for ${clean(latest.date, 7)}: ${num(latest.ffpi)!.toFixed(1)} (2014-2016 = 100)${changes.join('')}${groups.length ? `. ${groupLabel}: ${groups.join(', ')}` : ''}.`,
     'The FAO index tracks world export prices of food commodities. It is not the price shoppers pay in any one country.',
   ];
 }
@@ -1514,18 +1529,44 @@ const TARIFF_INDEX_KEY = 'trade:tariffs:v2:index';
 const MAX_TARIFF_REPORTERS = 3;
 const ISO2_TO_UN: ReadonlyMap<string, string> = new Map(Object.entries(UN_TO_ISO2 as Record<string, string>).map(([un, code]) => [code, un]));
 
-/** The countries whose tariff series a question reads: the ones it names, or the United States. */
-function tariffReporters(scope: GeoScope | null): Array<{ code: string; label: string; key: string | null }> {
-  const named = scope?.countries.length ? scope.countries.slice(0, MAX_TARIFF_REPORTERS) : [{ code: 'US', label: countryName('US') }];
-  return named.map(({ code, label }) => {
-    const un = ISO2_TO_UN.get(code);
-    return { code, label, key: un ? `trade:tariffs:v2:${M49_TO_WTO_CODE[un] ?? un}` : null };
-  });
+const EU_TARIFF_CODE = '918';
+
+interface TariffReporter {
+  label: string;
+  /** The codes its series may be stored under, the first that exists wins. */
+  codes: string[];
+  /** EU members the question named. They apply the EU's tariff and have no series of their own. */
+  members: string[];
 }
+
+/**
+ * The tariff series a question reads: the countries it names, or the United
+ * States. The seed is keyed by the code WTO reports for each economy. For
+ * India, Norway and Switzerland that has been the UN code and the UN Comtrade
+ * one at different times, so both are tried (#12133).
+ */
+function tariffReporters(scope: GeoScope | null): TariffReporter[] {
+  const named = scope?.countries.length ? scope.countries : [{ code: 'US', label: countryName('US') }];
+  const reporters: TariffReporter[] = [];
+  for (const { code, label } of named) {
+    const un = ISO2_TO_UN.get(code);
+    if (!un) continue;
+    if (EU_MEMBER_REPORTERS.has(un)) {
+      const eu = reporters.find((r) => r.codes[0] === EU_TARIFF_CODE);
+      if (eu) eu.members.push(label);
+      else reporters.push({ label: 'European Union', codes: [EU_TARIFF_CODE], members: [label] });
+    } else {
+      reporters.push({ label, codes: [un, ...(M49_TO_WTO_CODE[un] ? [M49_TO_WTO_CODE[un]!] : [])], members: [] });
+    }
+  }
+  return reporters.slice(0, MAX_TARIFF_REPORTERS);
+}
+
+const tariffKey = (code: string) => `trade:tariffs:v2:${code}`;
 
 export function buildTariffs(payloads: readonly unknown[], input: DatasetBuildInput): string | null {
   const [index, ...series] = payloads;
-  const reporters = tariffReporters(input.scope).filter((r) => r.key);
+  const reporters = tariffReporters(input.scope);
   const covered = isRow(index) && Array.isArray(index.reporters) ? new Set(index.reporters.map(String)) : null;
   if (!covered && series.every((s) => !isRow(s))) return null;
 
@@ -1537,9 +1578,11 @@ export function buildTariffs(payloads: readonly unknown[], input: DatasetBuildIn
     const payload = series[i];
     const points = isRow(payload) ? rows(payload.datapoints).filter((p) => num(p.year) !== null && num(p.tariffRate) !== null).sort((a, b) => num(b.year)! - num(a.year)!) : [];
     if (points.length === 0) {
-      lines.push(`- ${reporter.label}: ${covered && !covered.has(reporter.key!.split(':').pop()!) ? 'not one of the countries this dataset covers' : 'its series did not load for this answer'}.`);
+      lines.push(`- ${reporter.label}: ${covered && !reporter.codes.some((code) => covered.has(code)) ? 'not one of the countries this dataset covers' : 'its series did not load for this answer'}.`);
       continue;
     }
+    // The WTO reports one tariff for the EU. Its members have no series, and a member read as "not covered" was answered as no data.
+    if (reporter.members.length) lines.push(`- ${reporter.members.join(', ')}: ${reporter.members.length > 1 ? 'they are European Union members and apply' : 'it is a European Union member and applies'} the EU's common tariff, in the next row. No separate national rate exists.`);
     const at = (p: Row) => `${num(p.tariffRate)!.toFixed(1)}% in ${num(p.year)}`;
     const earlier = [points[1], points.find((p) => num(p.year)! <= num(points[0]!.year)! - 5), points[points.length - 1]]
       .filter((p, at_, list): p is Row => p !== undefined && list.indexOf(p) === at_ && p !== points[0]);
@@ -1624,7 +1667,11 @@ export function buildOilTrade(payloads: readonly unknown[], input: DatasetBuildI
       const reading = buyer ? latestMonthly(buyer.crudeKbd, clean(e.to, 7)) : null;
       return reading ? [{ name: clean(e.name, 30) || countryName(e.iso2), reading }] : [];
     }).sort((a, b) => b.reading.value - a.reading.value);
-    if (suppliers.length === 0) continue;
+    // Not every importer is in the series. Unsaid, the answer named suppliers from memory.
+    if (suppliers.length === 0) {
+      lines.push(`${country.label}: no list of the countries that supply its crude is held here, so its suppliers cannot be named or ranked from these figures.`);
+      continue;
+    }
     lines.push(`Crude that ${country.label} declared importing from the exporters in the series, by supplier, from UN Comtrade: ${suppliers.slice(0, 8).map((s) => `${s.name} ${kbd(s.reading)}`).join(', ')}.`
       + ` Do not add these into a total for ${country.label}: suppliers outside the series are missing and the months differ.`);
   }
@@ -1764,7 +1811,7 @@ export function buildConflictEvents(data: unknown, input: DatasetBuildInput): st
       ? `It has nothing for ${monthName(thisMonth)}${unpublished.length > 1 ? `, and nothing for ${unpublished.filter((m) => m !== thisMonth).map(monthName).join(' or ')}` : ''}: UCDP has not published those months. No event count and no death count for ${monthName(thisMonth)} can be read from it, for any country.`
       : `Its newest month, ${monthName(latestMonth)}, is still being filled in.`,
     `Events worldwide by month: ${months.slice(-6).map(([month, count]) => `${month} ${int(count)}`).join(', ')}.`,
-    'It gives no deaths per country or per month, and no events per country. A total for one country cannot be worked out from these figures.',
+    'It gives no deaths per country or per month, and no events per country. A total for one country cannot be worked out from these figures, and a month with more events is not shown to be a deadlier month.',
   ];
 
   const scope = input.scope;
@@ -1851,7 +1898,7 @@ export function buildHotspotEscalation(payloads: readonly unknown[], input: Data
   const line = (r: HotspotEscalationReading) => `- ${clean(r.name, 40)}: ${r.combinedScore.toFixed(1)} (news ${int(r.components.newsActivity)}, instability ${int(r.components.ciiContribution)}, nearby events ${int(r.components.geoConvergence)}, military flights ${int(r.components.militaryActivity)}; fixed baseline ${r.staticBaseline})`;
   const { ordered, named } = namedFirst(readings, input.question, (r) => `${r.name} ${HOTSPOT_BY_ID.get(r.hotspotId)?.location ?? ''}`, ['hotspot', 'hotspots']);
   const lines = [
-    `Escalation level of ${readings.length} hotspots World Monitor watches, from 1 (calm) to 5 (most escalated), worked out for this answer. Each level blends four readings scored 0 to 100 (news matching the hotspot, the instability score of its countries, protests, military flights and earthquakes within 300 km, and military flights nearby) with a fixed baseline per hotspot. ${snapshotLine(input.fetchedAt)}`.trim(),
+    `Escalation level of ${readings.length} hotspots World Monitor watches, from 1 (calm) to 5 (most escalated), worked out for this answer. Each level is 70% four readings scored 0 to 100 (news matching the hotspot; the instability score of its countries; nearby events, which are protests, military flights and earthquakes within 300 km; and military flights near it) and 30% a fixed baseline for the hotspot on the same 1 to 5 scale. ${snapshotLine(input.fetchedAt)}`.trim(),
     'These are levels at this moment. No earlier levels are kept, so they cannot show which hotspot is rising or falling, or which is escalating fastest. Say so, then give the highest levels.',
     'Not counted in these levels: breaking-news flags, how fast news is arriving, and naval vessels.',
     named ? 'Hotspots the question names first, then the highest levels:' : 'Highest levels now:',
@@ -1915,9 +1962,15 @@ function shockScenarioLines(chokepoint: string, { country, response: r }: ShockS
   const now = r.currentFlows;
   if (now && now.gulfCrudeShare > 0) lines.push(`${country}, on its latest filings (${clean(now.fromMonth, 7)} to ${clean(now.toMonth, 7)}): ${percent(now.gulfCrudeShare)} of crude imports exposed, loss ${int(now.crudeLossKbd)} kb/d before any rerouting.`);
   const products = r.products.filter((p) => Number.isFinite(p.deficitPct));
-  if (products.length) lines.push(`${country}, shortfall as a share of demand: ${products.map((p) => `${/^[A-Z]+$/.test(clean(p.product, 20)) ? clean(p.product, 20) : clean(p.product, 20).toLowerCase()} ${p.deficitPct.toFixed(0)}%`).join(', ')}.`);
+  // The model works fuel shortfalls out at the loss after rerouting. Unlabelled, four of four answers gave them as the first month's.
+  const afterRerouting = before?.crudeLossAfterBypassKbd !== undefined && before.crudeLossAfterBypassKbd !== before.crudeLossKbd;
+  if (products.length) lines.push(`${country}, fuel shortfall as a share of demand${afterRerouting ? ', once exporters have rerouted' : ''}: ${products.map((p) => `${/^[A-Z]+$/.test(clean(p.product, 20)) ? clean(p.product, 20) : clean(p.product, 20).toLowerCase()} ${p.deficitPct.toFixed(0)}%`).join(', ')}.`);
   if (r.effectiveCoverDays === -1) lines.push(`${country} is a net oil exporter, so no days of import cover apply.`);
-  if (clean(r.assessment, 300)) lines.push(`${country}, stocks: ${clean(r.assessment, 300)}`);
+  if (clean(r.assessment, 300)) lines.push(`${country}, the model's summary: ${clean(r.assessment, 300)}`);
+  // Under 90 days the summary names the worst fuel and the cover in one sentence, and the cover was read as that fuel's alone.
+  if (r.effectiveCoverDays > 0 && r.effectiveCoverDays <= 90) {
+    lines.push(`${country}, how long its oil stocks last: about ${int(r.effectiveCoverDays)} days against the crude it would lose. That counts all its oil stocks, not the stocks of one fuel.`);
+  }
   const firstMonth = r.limitations.flatMap((note) => note.split(/(?<=\.)\s+/)).find((sentence) => /first month/i.test(sentence));
   if (firstMonth) lines.push(`${country}, first month: ${clean(firstMonth, 260)}`);
   if (r.gasSensitivity?.dataAvailable && clean(r.gasSensitivity.assessment, 420)) lines.push(`Gas: ${clean(r.gasSensitivity.assessment, 420)}`);
@@ -1975,6 +2028,8 @@ export function buildKeywordSpikes(payload: unknown, input: DatasetBuildInput): 
     return lines.join('\n');
   }
   const { ordered } = namedFirst(spikes, input.question, (s) => clean(s.term, 40), ['keywords', 'keyword', 'spiking', 'spike', 'spikes', 'news', 'terms', 'trending']);
+  // The count comes first: with only the closing "7 of 10", four of four answers said seven terms were spiking.
+  lines.push(`${plural(spikes.length, 'term')} ${spikes.length === 1 ? 'passes' : 'pass'} that test right now:`);
   return fitRows(lines, ordered.map((s) => {
     const rate = num(s.multiplier);
     const publishers = num(s.uniqueSources);
@@ -2036,7 +2091,7 @@ const TARIFFS: DatasetBlockDefinition = {
   title: 'Tariff Averages',
   panels: ['trade-policy'],
   layers: [],
-  keys: (_nowMs, input) => [TARIFF_INDEX_KEY, ...tariffReporters(input.scope).flatMap((r) => (r.key ? [r.key] : []))],
+  keys: (_nowMs, input) => [TARIFF_INDEX_KEY, ...tariffReporters(input.scope).map((r) => (r.codes.length > 1 ? r.codes.map(tariffKey) : tariffKey(r.codes[0]!)))],
   parts: ['the list of countries covered'],
   build: (payloads, input) => buildTariffs(payloads, input),
 };

@@ -173,8 +173,10 @@ describe('the twelve tools #12114 adds to the router table', () => {
     assert.deepEqual(keys('get_tariff_averages', 'What tariff does the US charge on imports from China?'), ['trade:tariffs:v2:index', 'trade:tariffs:v2:840', 'trade:tariffs:v2:156']);
     // No country named: the United States series, and never every reporter.
     assert.deepEqual(keys('get_tariff_averages', 'What is the average tariff?'), ['trade:tariffs:v2:index', 'trade:tariffs:v2:840']);
-    // India's WTO series is stored under 699, not its UN code 356.
-    assert.deepEqual(keys('get_tariff_averages', 'India tariff rate'), ['trade:tariffs:v2:index', 'trade:tariffs:v2:699']);
+    // India's series has been stored under its UN code and under its UN Comtrade code. Production holds 356 (#12133).
+    assert.deepEqual(blockOf('get_tariff_averages').keys(NOW, source('India tariff rate')), ['trade:tariffs:v2:index', ['trade:tariffs:v2:356', 'trade:tariffs:v2:699']]);
+    // The WTO reports one tariff for the EU, so two members read one series.
+    assert.deepEqual(keys('get_tariff_averages', 'Tariffs in France, Germany and Japan'), ['trade:tariffs:v2:index', 'trade:tariffs:v2:918', 'trade:tariffs:v2:392']);
     assert.deepEqual(keys('get_oil_trade_series', 'How much crude oil does India import?'), ['energy:oil-trade-series:v1', 'energy:jodi-oil:v1:IN']);
     assert.deepEqual(keys('get_oil_trade_series', 'Who exports the most crude?'), ['energy:oil-trade-series:v1']);
     assert.deepEqual(keys('get_chokepoint_dependencies', 'Which countries depend most on the Strait of Malacca?'), [
@@ -250,6 +252,11 @@ describe('#12114 blocks from a production snapshot', () => {
     assert.doesNotMatch(egypt, /- Tomatoes|Largest single-product/);
     assert.match(egypt, /FAO Food Price Index for 2026-11: 132\.0 \(2014-2016 = 100\), -1\.3% on the month before, \+5\.4% on a year earlier/);
     assert.match(egypt, /It is not the price shoppers pay in any one country\./);
+    // Each group carries its own change: a bare level was read as a fall.
+    assert.match(egypt, /By group, index level and its change on the month before: cereals 113\.6 \(-2\.7%\), vegetable oils 198\.3 \(-0\.5%\), meat 124\.8 \(-0\.1%\), dairy 119\.7 \(\+1\.4%\), sugar 109\.5 \(-9\.7%\)\./);
+    const gap = payload('economic:fao-ffpi:v1');
+    gap.points.splice(-2, 1);
+    assert.match(buildConsumerPrices(null, null, gap, input('world food prices'))!, /By group, index level only, with no change given: cereals 113\.6, vegetable oils 198\.3,/);
 
     const uae = buildConsumerPrices(...args, input('Are groceries getting more expensive in the UAE?'))!;
     assert.doesNotMatch(uae, /There is no price data for/);
@@ -277,6 +284,19 @@ describe('#12114 blocks from a production snapshot', () => {
     index.reporters = index.reporters.filter((code: string) => code !== '156');
     assert.match(buildTariffs([index, payload('trade:tariffs:v2:840'), null], question)!, /- China: not one of the countries this dataset covers\./);
     assert.equal(buildTariffs([null, null], input('tariffs')), null);
+
+    // India is covered when the index lists either of its codes.
+    const indexWithIndia = payload('trade:tariffs:v2:index');
+    assert.ok(indexWithIndia.reporters.includes('356') && !indexWithIndia.reporters.includes('699'), 'the fixture index lists India as production does');
+    const india = buildTariffs([indexWithIndia, payload('trade:tariffs:v2:156')], input('How high are India\'s import duties on average?'))!;
+    assert.match(india, /- India, MFN simple average on all imports: /);
+    assert.doesNotMatch(india, /not one of the countries/);
+    assert.match(buildTariffs([indexWithIndia, null], input('India tariff rate'))!, /- India: its series did not load for this answer\./);
+
+    // An EU member is answered with the EU's row, and told why.
+    const eu = buildTariffs([indexWithIndia, payload('trade:tariffs:v2:840')], input('What tariffs do France and Germany charge?'))!;
+    assert.match(eu, /- France, Germany: they are European Union members and apply the EU's common tariff, in the next row\. No separate national rate exists\.\n- European Union, MFN simple average on all imports: /);
+    assert.match(buildTariffs([indexWithIndia, payload('trade:tariffs:v2:840')], input('What tariff does Italy charge?'))!, /- Italy: it is a European Union member and applies the EU's common tariff/);
   });
 
   it('oil trade: the country\'s own import figure with its month, and suppliers that are never summed', () => {
@@ -290,6 +310,10 @@ describe('#12114 blocks from a production snapshot', () => {
     // An exporter in the series is read from it; no country named ranks the exporters.
     assert.match(buildOilTrade([payload('energy:oil-trade-series:v1'), null], input('How much oil does Saudi Arabia export?'))!, /From the exporter series:\n- Saudi Arabia: crude exports 5,379 kb\/d \(2026-09\) by its own JODI report/);
     assert.match(buildOilTrade([payload('energy:oil-trade-series:v1')], input('Who exports the most crude?'))!, /Exporters in the series, largest reported crude exports first:\n- Saudi Arabia/);
+    // China files no imports the series reads. Unsaid, the answer listed suppliers from memory.
+    const china = buildOilTrade([payload('energy:oil-trade-series:v1'), null], input('Where does China get its crude from?'))!;
+    assert.match(china, /China: no list of the countries that supply its crude is held here, so its suppliers cannot be named or ranked from these figures\./);
+    assert.doesNotMatch(body, /no list of the countries that supply/);
     assert.equal(buildOilTrade([null], input('oil')), null);
   });
 
@@ -332,7 +356,7 @@ describe('#12114 blocks from a production snapshot', () => {
     assert.match(body, /The newest event it has is dated 2026-10-31\./);
     assert.match(body, /It has nothing for December 2026, and nothing for November 2026: UCDP has not published those months\. No event count and no death count for December 2026 can be read from it, for any country\./);
     assert.match(body, /Events worldwide by month: 2026-05 1,685, .* 2026-10 2,389\./);
-    assert.match(body, /It gives no deaths per country or per month, and no events per country\./);
+    assert.match(body, /It gives no deaths per country or per month, and no events per country\. A total for one country cannot be worked out from these figures, and a month with more events is not shown to be a deadlier month\./);
     assert.match(body, /They are a sample: \d+ of the 21,400 events are held here.* Do not add them up as a total for the country\./);
     assert.match(body, /- 2026-10-31, Salingyi township, Myanmar \(Burma\): Government of Myanmar \(Burma\) against SCEF, state based, 1 death \(best estimate\)/);
     // The dashboard's war and minor classes come from a capped event list and are left out.
@@ -428,6 +452,7 @@ describe('#12114 blocks from a production snapshot', () => {
     const feeds = ['news:insights:v1', 'risk:scores:sebuf:v14', 'military:flights:v1', 'unrest:events:v1', 'seismology:earthquakes:v1'].map(payload);
     const body = buildHotspotEscalation(feeds, input('Which hotspots are escalating fastest?'))!;
     assert.match(body, /^Escalation level of 29 hotspots World Monitor watches, from 1 \(calm\) to 5 \(most escalated\)/);
+    assert.match(body, /Each level is 70% four readings scored 0 to 100 \(.*\) and 30% a fixed baseline for the hotspot on the same 1 to 5 scale\./);
     assert.match(body, /No earlier levels are kept, so they cannot show which hotspot is rising or falling, or which is escalating fastest\./);
     const rows = body.split('\n').filter((line) => line.startsWith('- '));
     assert.equal(rows.length, 10);
@@ -499,11 +524,21 @@ describe('#12114 blocks from a production snapshot', () => {
     assert.match(body, /^Scenario run for this question by World Monitor's energy shock model: Strait of Hormuz 100% closed\. It is a model estimate/);
     assert.match(body, /it sets no length for the closure/);
     assert.match(body, /Japan, crude oil: the model counts 93% of its crude imports as exposed .* Loss 1,793 kb\/d at first, 795 kb\/d once exporters reroute through pipelines that bypass Strait of Hormuz\./);
-    assert.match(body, /Japan, shortfall as a share of demand: gasoline 28%, diesel 23%, jet fuel 31%, LPG 6%, naphtha 42%\./);
-    assert.match(body, /Japan, stocks: With 176 days IEA cover/);
+    assert.match(body, /Japan, fuel shortfall as a share of demand, once exporters have rerouted: gasoline 28%, diesel 23%, jet fuel 31%, LPG 6%, naphtha 42%\./);
+    assert.match(body, /Japan, the model's summary: With 176 days IEA cover/);
+    assert.doesNotMatch(body, /how long its oil stocks last/);
     assert.match(body, /Japan, first month: The first month runs at the before-bypass loss/);
     assert.match(body, /^Gas: JP LNG exposure to Strait of Hormuz/m);
     assert.ok(body.length <= MAX_DATASET_BLOCK_CHARS);
+
+    // A short cover arrives in one sentence with the worst fuel, so it gets a line of its own. A route with no bypass has no rerouting to name.
+    const short = structuredClone(snapshot.computed.energyShock);
+    Object.assign(short.scenarios[0].response, { effectiveCoverDays: 88, assessment: 'Japan faces 7.8% lpg deficit under 100% Strait of Hormuz disruption; JODI-reported stock cover: ~88 days (not IEA data).' });
+    delete short.scenarios[0].response.preCrisisBaseline.crudeLossAfterBypassKbd;
+    const shortBody = buildEnergyShock(short, input('Hormuz Japan'))!;
+    assert.match(shortBody, /Japan, how long its oil stocks last: about 88 days against the crude it would lose\. That counts all its oil stocks, not the stocks of one fuel\./);
+    assert.match(shortBody, /Japan, fuel shortfall as a share of demand: gasoline 28%/);
+    assert.match(shortBody, /Loss 1,793 kb\/d\.$/m);
 
     const unsupported = structuredClone(snapshot.computed.energyShock);
     Object.assign(unsupported.scenarios[0].response, { dataAvailable: false, assessment: 'Insufficient data to compute shock scenario for JP.' });
@@ -535,6 +570,9 @@ describe('#12114 blocks from a production snapshot', () => {
     const body = buildKeywordSpikes({ result, takedowns: new Set<string>() }, input('Which keywords are spiking in the news right now?'))!;
     assert.match(body, /^Words and names in far more news headlines than usual: stories of the last 2 hours against the \d+ hours before, over [\d,]+ stories/);
     assert.match(body, /A term is listed when at least 5 stories carry it/);
+    // The count of terms comes before the rows, which the size limit can cut short.
+    assert.ok(body.includes(`\n${result.spikes.length} terms pass that test right now:\n- `));
+    assert.match(buildKeywordSpikes({ result: { ...result, spikes: result.spikes.slice(0, 1) }, takedowns: null }, input('spikes'))!, /\n1 term passes that test right now:\n- /);
     const first = result.spikes[0];
     assert.match(body, new RegExp(`- ${first.term}: ${first.count} stories, ${first.multiplier.toFixed(1)} times its usual rate, ${first.uniqueSources} publishers\\. One headline: "`));
     assert.ok(body.length <= MAX_DATASET_BLOCK_CHARS);
