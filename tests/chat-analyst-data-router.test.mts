@@ -211,8 +211,10 @@ describe('analyst data tool list', () => {
     ],
     // The tool reads the 1.5 MB event list. The block reads the subset the dashboard boots with.
     get_conflict_events: ['conflict:ucdp-events-bootstrap:v1'],
-    // The tool's key has places and counts and no headline.
-    get_positive_events: ['news:digest:v1:happy:en'],
+    // The fallback row the score handler keeps behind its ten minute live row.
+    get_hotspot_escalation: ['risk:scores:sebuf:stale:v14'],
+    // The tool's key has places and counts and no headline. The digest cell has them, and the accepted snapshot outlives it.
+    get_positive_events: ['news:digest:v1:happy:en', 'news:digest:lastgood:v1:happy:en'],
   };
   // The question each block names its keys from, for a block that reads one key per place.
   const KEY_QUESTION: Readonly<Record<string, string>> = {
@@ -1233,7 +1235,10 @@ describe('router-only blocks: size and sanitizing', () => {
     assert.deepEqual(ROUTER_BLOCKS.filter((def) => def.compute).map((def) => def.id).sort(), Object.keys(COMPUTED).sort());
     for (const question of QUESTIONS) {
       for (const def of ROUTER_BLOCKS) {
-        const payloads = await Promise.all(def.keys(snapshot.capturedAt, sourceInput(question)).flat().map(async (key) => (await snapshotRead(key)).data));
+        // One payload per entry: a chain of keys is read as its first key the snapshot holds.
+        const payloads: unknown[] = def.keys(snapshot.capturedAt, sourceInput(question))
+          .map((entry) => [entry].flat().find((key) => key in snapshot.keys))
+          .map((key) => (key ? structuredClone(snapshot.keys[key]) : null));
         if (def.compute) payloads.push(structuredClone(COMPUTED[def.id]));
         const body = def.build(payloads, input(question));
         assert.ok(body, `${def.id} did not build for "${question}"`);

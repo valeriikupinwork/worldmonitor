@@ -64,6 +64,7 @@ import {
 import { M49_TO_WTO_CODE } from '../../trade/v1/_tradestats-tariff';
 import { CII_RISK_SCORE_CACHE_KEYS } from '../../../_shared/cache-keys';
 import { filterRevokedUrls, readRevokedUrlSet } from '../../../_shared/digest-revocations';
+import { LASTGOOD_MAX_AGE_MS, lastGoodKey } from '../../news/v1/_lastgood';
 import { loadKeywordSpikes, type KeywordSpikesResult } from '../../../_shared/keyword-spikes';
 import UN_TO_ISO2 from '../../../../scripts/shared/un-to-iso2.json';
 import ISO2_TO_ISO3 from '../../../../shared/iso2-to-iso3.js';
@@ -1791,16 +1792,20 @@ const GOOD_NEWS_CATEGORY_LABELS: Readonly<Record<string, string>> = {
   community: 'Community',
 };
 
-export function buildGoodNews(digest: unknown, geo: unknown, revoked: unknown, input: DatasetBuildInput): string | null {
+export function buildGoodNews(source: unknown, geo: unknown, revoked: unknown, input: DatasetBuildInput): string | null {
   // A headline an operator took down must not come back through this section,
   // so without the takedown list no headline is shown at all.
   const takedowns = revoked instanceof Set ? revoked as ReadonlySet<string> : null;
-  const categories = takedowns && isRow(digest) && isRow(digest.categories) ? digest.categories : null;
+  // The 15 minute digest cell, or the accepted snapshot that outlives it, which wraps the digest in `data`.
+  const digest = isRow(source) && isRow(source.data) && isRow(source.data.categories) ? source.data : source;
+  const collected = isRow(digest) && typeof digest.generatedAt === 'string' ? Date.parse(digest.generatedAt) : NaN;
+  // The digest endpoint serves a snapshot for six hours and no longer. So does this section.
+  const expired = Number.isFinite(collected) && input.nowMs - collected > LASTGOOD_MAX_AGE_MS;
+  const categories = takedowns && !expired && isRow(digest) && isRow(digest.categories) ? digest.categories : null;
   const places = isRow(geo) ? rows(geo.events).filter((p) => num(p.count) !== null && clean(p.name, 40)) : [];
   if (!categories && places.length === 0) return null;
 
-  const collected = isRow(digest) && typeof digest.generatedAt === 'string' ? Date.parse(digest.generatedAt) : NaN;
-  const lines = [`Positive news World Monitor collects from good-news, science and nature publishers. Headlines are the publishers' own words.${takedowns && Number.isFinite(collected) ? ` Collected ${utcMinute(collected)}.` : ''}`];
+  const lines = [`Positive news World Monitor collects from good-news, science and nature publishers. Headlines are the publishers' own words.${categories && Number.isFinite(collected) ? ` Collected ${utcMinute(collected)}.` : ''}`];
   if (categories) {
     const perCategory = Object.entries(GOOD_NEWS_CATEGORY_LABELS).map(([id, label]) => {
       const bucket = isRow(categories[id]) ? rows((categories[id] as Row).items) : [];
@@ -1828,7 +1833,9 @@ export function buildGoodNews(digest: unknown, geo: unknown, revoked: unknown, i
   }
   if (places.length === 0) return null;
   lines.push(`Places with the most positive stories on the map: ${[...places].sort((a, b) => num(b.count)! - num(a.count)!).slice(0, 8).map((p) => `${clean(p.name, 60)} ${int(num(p.count)!)} (${clean(p.category, 30).replace(/-/g, ' ') || 'uncategorised'})`).join(', ')}.`);
-  lines.push('Only story counts by place are here. There are no headlines, so what the stories say cannot be read from this.');
+  lines.push(expired
+    ? 'Only story counts by place are here. The newest headline collection is more than six hours old, so no headline is shown and what the stories say cannot be read from this.'
+    : 'Only story counts by place are here. There are no headlines, so what the stories say cannot be read from this.');
   return lines.join('\n');
 }
 
@@ -2074,7 +2081,8 @@ const GOOD_NEWS: DatasetBlockDefinition = {
   title: 'Good News',
   panels: ['positive-feed'],
   layers: ['positiveEvents'],
-  keys: () => ['news:digest:v1:happy:en', 'positive_events:geo-bootstrap:v1'],
+  // The digest cell lives 15 minutes and is rebuilt on request. The accepted snapshot behind it lives six hours.
+  keys: () => [['news:digest:v1:happy:en', lastGoodKey('happy', 'en')], 'positive_events:geo-bootstrap:v1'],
   // The takedown list every reader of a news digest must apply (#7084).
   compute: async () => {
     const revoked = await readRevokedUrlSet();
@@ -2090,7 +2098,8 @@ const HOTSPOT_ESCALATION: DatasetBlockDefinition = {
   title: 'Hotspot Escalation Levels',
   panels: ['escalation-correlation'],
   layers: ['hotspots'],
-  keys: () => ['news:insights:v1', CII_RISK_SCORE_CACHE_KEYS.live, 'military:flights:v1', 'unrest:events:v1', 'seismology:earthquakes:v1'],
+  // The live score row lives ten minutes. The stale row behind it is what the rest of the analyst context reads.
+  keys: () => ['news:insights:v1', [CII_RISK_SCORE_CACHE_KEYS.live, CII_RISK_SCORE_CACHE_KEYS.stale], 'military:flights:v1', 'unrest:events:v1', 'seismology:earthquakes:v1'],
   parts: ['news matches', 'country instability scores', 'military flights', 'protests', 'earthquakes'],
   build: (payloads, input) => buildHotspotEscalation(payloads, input),
 };

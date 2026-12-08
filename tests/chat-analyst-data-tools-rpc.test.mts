@@ -366,6 +366,40 @@ describe('#12114 blocks from a production snapshot', () => {
     assert.equal(buildGoodNews(null, null, new Set<string>(), input('good news')), null);
   });
 
+  it('good news: reads the accepted snapshot when the 15 minute digest cell has expired, for six hours', async () => {
+    const def = blockOf('get_positive_events');
+    assert.deepEqual(def.keys(NOW, source('good news')), [['news:digest:v1:happy:en', 'news:digest:lastgood:v1:happy:en'], 'positive_events:geo-bootstrap:v1']);
+
+    const digest = payload('news:digest:v1:happy:en');
+    const snapshotOnly = async (key: string): Promise<DatasetRead> => {
+      if (key === 'news:digest:v1:happy:en') return { status: 'miss', data: null, fetchedAt: null };
+      if (key === 'news:digest:lastgood:v1:happy:en') return { status: 'hit', data: { acceptedAt: Date.parse(digest.generatedAt), itemCount: 12, data: digest }, fetchedAt: null };
+      return snapshotRead(key);
+    };
+    const originalFetch = globalThis.fetch;
+    const env = ['UPSTASH_REDIS_REST_URL', 'UPSTASH_REDIS_REST_TOKEN'].map((name) => [name, process.env[name]] as const);
+    // No Redis configured: the takedown list reads as complete and empty.
+    for (const [name] of env) delete process.env[name];
+    try {
+      const block = await load(def, 'Is there any good news in the world today?', snapshotOnly);
+      assert.equal(block.loaded, true);
+      assert.doesNotMatch(block.text, /Not loaded for this answer/);
+      assert.match(block.text, /Collected 2026-12-08 04:08 UTC\./);
+      assert.match(block.text, /^- Good news: /m);
+    } finally {
+      globalThis.fetch = originalFetch;
+      for (const [name, value] of env) if (value !== undefined) process.env[name] = value;
+    }
+
+    // A snapshot past six hours is not served by the digest endpoint, and not here.
+    const old = buildGoodNews({ acceptedAt: 0, data: digest }, payload('positive_events:geo-bootstrap:v1'), new Set<string>(), { ...input('good news'), nowMs: Date.parse(digest.generatedAt) + 6 * 3_600_000 + 1 })!;
+    assert.doesNotMatch(old, /^- /m);
+    assert.doesNotMatch(old, /Collected/);
+    assert.match(old, /The newest headline collection is more than six hours old, so no headline is shown/);
+    const inside = buildGoodNews({ acceptedAt: 0, data: digest }, null, new Set<string>(), { ...input('good news'), nowMs: Date.parse(digest.generatedAt) + 6 * 3_600_000 - 1 })!;
+    assert.match(inside, /^- Good news: /m);
+  });
+
   it('good news: an unreadable takedown list is named as headlines that did not load', async () => {
     const restore = silenceWarnings();
     const env = ['UPSTASH_REDIS_REST_URL', 'UPSTASH_REDIS_REST_TOKEN'].map((name) => [name, process.env[name]] as const);
@@ -405,6 +439,20 @@ describe('#12114 blocks from a production snapshot', () => {
     // A hotspot the question names leads the list.
     assert.match(buildHotspotEscalation(feeds, input('How escalated is Taipei?'))!.split('\n').find((line) => line.startsWith('- '))!, /^- Taipei: /);
     assert.equal(buildHotspotEscalation([null, null, null, null, null], input('hotspots')), null);
+  });
+
+  it('hotspot escalation: instability scores fall back to the stale row when the live one has expired', async () => {
+    const def = blockOf('get_hotspot_escalation');
+    assert.deepEqual(def.keys(NOW, source('hotspots'))[1], ['risk:scores:sebuf:v14', 'risk:scores:sebuf:stale:v14']);
+    const read = async (key: string): Promise<DatasetRead> => {
+      if (key === 'risk:scores:sebuf:v14') return { status: 'miss', data: null, fetchedAt: null };
+      if (key === 'risk:scores:sebuf:stale:v14') return snapshotRead('risk:scores:sebuf:v14');
+      return snapshotRead(key);
+    };
+    const block = await load(def, 'Which hotspots are escalating fastest?', read);
+    assert.doesNotMatch(block.text, /Not loaded for this answer/);
+    const without = await load(def, 'Which hotspots are escalating fastest?', async (key) => (key.startsWith('risk:scores') ? { status: 'miss', data: null, fetchedAt: null } : snapshotRead(key)));
+    assert.match(without.text, /Not loaded for this answer: country instability scores\. /);
   });
 
   it('hotspot escalation: the block and the MCP tool score from one function', async () => {
