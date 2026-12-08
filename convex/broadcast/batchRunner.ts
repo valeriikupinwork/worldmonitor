@@ -872,8 +872,8 @@ async function buildBatchMessages(args: {
       to: recipient.normalizedEmail,
       replyTo: args.replyTo,
       subject: args.subject,
-      html: args.htmlTemplate.replaceAll(UNSUBSCRIBE_URL_PLACEHOLDER, unsubscribeUrl),
-      text: args.textTemplate.replaceAll(UNSUBSCRIBE_URL_PLACEHOLDER, unsubscribeUrl),
+      html: args.htmlTemplate.split(UNSUBSCRIBE_URL_PLACEHOLDER).join(unsubscribeUrl),
+      text: args.textTemplate.split(UNSUBSCRIBE_URL_PLACEHOLDER).join(unsubscribeUrl),
       headers,
       tags,
     });
@@ -1159,15 +1159,64 @@ export const startBatchBroadcast = internalAction({
   },
 });
 
+export type BatchStatusSnapshot = {
+  runId: string;
+  campaignId: string;
+  waveId: string;
+  source: "registrations" | "users";
+  status:
+    | "queued"
+    | "sending"
+    | "paused"
+    | "stopped"
+    | "killed"
+    | "completed"
+    | "failed";
+  stopRequested: boolean;
+  stopReason: string | null;
+  from: string;
+  replyTo: string;
+  sentCount: number;
+  rejectedCount: number;
+  skippedInvalidCount: number;
+  skippedSuppressedCount: number;
+  skippedDeletingCount: number;
+  skippedDuplicateCount: number;
+  chunksProcessed: number;
+  nextChunkIndex: number;
+  sourceExhausted: boolean;
+  pendingChunkIndex: number | null;
+  killGateReason: string | null;
+  lastError: string | null;
+};
+
+export type ResumeBatchBroadcastResult =
+  | ({ dryRun: true } & BatchStatusSnapshot)
+  | {
+      dryRun: false;
+      runId: string;
+      status: string;
+      resumed: false;
+      reason: string;
+    }
+  | {
+      dryRun: false;
+      runId: string;
+      resumed: true;
+      status: string;
+      chunksSentThisInvocation: number;
+      scheduledContinuation: boolean;
+    };
+
 export const resumeBatchBroadcast = internalAction({
   args: {
     runId: v.string(),
     dryRun: v.optional(v.boolean()),
     maxChunksPerInvocation: v.optional(v.number()),
   },
-  handler: async (ctx, args) => {
+  handler: async (ctx, args): Promise<ResumeBatchBroadcastResult> => {
     const dryRun = args.dryRun ?? true;
-    const status = await ctx.runQuery(
+    const status: BatchStatusSnapshot | null = await ctx.runQuery(
       internal.broadcast.batchRunner.getBatchBroadcastStatus,
       { runId: args.runId },
     );
@@ -1180,10 +1229,10 @@ export const resumeBatchBroadcast = internalAction({
         ...status,
       };
     }
-    const prep = await ctx.runMutation(
-      internal.broadcast.batchRunner._prepareResumeRun,
-      { runId: args.runId },
-    );
+    const prep: { resumable: true } | { resumable: false; reason: string } =
+      await ctx.runMutation(internal.broadcast.batchRunner._prepareResumeRun, {
+        runId: args.runId,
+      });
     if (!prep.resumable) {
       return {
         dryRun: false as const,
