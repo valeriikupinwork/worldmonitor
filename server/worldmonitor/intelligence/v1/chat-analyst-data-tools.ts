@@ -42,6 +42,8 @@ import {
   type DatasetBuildInput,
   type Row,
 } from './chat-analyst-datasets';
+import { haversineKm } from '../../../../shared/geo-distance.js';
+import { resolveGeoCities } from './chat-analyst-geo-scope';
 import { normalizePhrase } from './chat-analyst-vocabulary';
 
 // ── Shared row helpers ───────────────────────────────────────────────────────
@@ -191,15 +193,28 @@ export function buildClimateAnomalies(data: unknown, input: DatasetBuildInput): 
 
 // ── Air quality ──────────────────────────────────────────────────────────────
 
+/** Radius around a resolved city center that captures its metro monitoring stations. */
+const CITY_STATION_RADIUS_KM = 50;
+
 export function buildAirQuality(data: unknown, input: DatasetBuildInput): string | null {
   if (!isRow(data) || !Array.isArray(data.stations)) return null;
   const all = rows(data.stations).filter((s) => num(s.aqi) !== null);
   const codes = input.scope ? scopeCodes(input.scope) : null;
   const byAqi = (a: Row, b: Row) => num(b.aqi)! - num(a.aqi)!;
   const byReading = (codes ? all.filter((s) => codes.has(iso2(s.country_code))) : all).sort(byAqi);
-  // A station matches when the question holds a part of its name whole: "San Francisco" in
-  // "San Francisco-Oakland-Fremont". Its country is the scope's job, and a short part is too common a word.
-  const matching = byReading.filter((s) => clean(s.city, 60).split(/[-,/()|]/).map(normalizePhrase)
+  const cities = resolveGeoCities(input.question, input.scope);
+  const nearCity = (s: Row): boolean => {
+    if (cities.length === 0) return false;
+    const lat = num(s.lat);
+    const lng = num(s.lng);
+    if (lat === null || lng === null) return false;
+    const cc = iso2(s.country_code);
+    return cities.some((c) => (!cc || cc === c.countryCode) && haversineKm(c.lat, c.lng, lat, lng) <= CITY_STATION_RADIUS_KM);
+  };
+  // A station matches when it sits near a city the question names, or when the question holds a
+  // part of its name whole: "San Francisco" in "San Francisco-Oakland-Fremont". Its country is the
+  // scope's job, and a short part is too common a word.
+  const matching = byReading.filter((s) => nearCity(s) || clean(s.city, 60).split(/[-,/()|]/).map(normalizePhrase)
     .some((part) => part.length >= 5 && part !== normalizePhrase(countryName(s.country_code)) && input.question.includes(` ${part} `)));
   const listed = matching.length ? [...matching, ...byReading.filter((s) => !matching.includes(s))] : byReading;
   const highest = matching.length ? 'Stations matching the question first, then the highest readings' : 'Highest readings';

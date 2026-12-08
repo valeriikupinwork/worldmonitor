@@ -24,6 +24,7 @@ import {
   type CountryMentionTerms,
 } from '../../../../shared/country-mention.js';
 import { resolveCountryCode } from '../../../../shared/country-code-resolve';
+import OUTBREAK_PLACES from '../../../../scripts/data/outbreak-places.json';
 import NEWS_PLACES from '../../../../scripts/shared/news-places.json';
 import { extractLocalizedCountries } from './chat-analyst-localized-places';
 import {
@@ -458,6 +459,121 @@ export function matchPlaces(scope: GeoScope, title: string, category: string | u
     }
   }
   return { countries, regions, score };
+}
+
+export interface GeoCity {
+  name: string;
+  countryCode: string;
+  lat: number;
+  lng: number;
+}
+
+const MAX_SCOPE_CITIES = 4;
+
+/**
+ * Plain English words that survive in `outbreak-places.json` (for example
+ * Metro, Indonesia or accented Salé, Morocco) and would falsely match
+ * ordinary questions.
+ */
+const CITY_LOOKUP_EXCLUDED = new Set([
+  'acre', 'afar', 'bade', 'bong', 'brent', 'bush', 'chin', 'colon', 'erode',
+  'falcon', 'ganja', 'honcho', 'jingling', 'lira', 'mage', 'mascara', 'meta',
+  'metro', 'mono', 'pare', 'pest', 'ruse', 'saga', 'sale', 'samba', 'shaping',
+  'tamale', 'tanga', 'tartar', 'tyre', 'warder',
+]);
+
+function normalizeCityKey(text: string): string {
+  return text
+    .toLowerCase()
+    .replace(/[ıəǝøłđðħ]/g, (letter) => BASE_LETTERS[letter]!)
+    .normalize('NFKD')
+    .replace(/\p{Diacritic}/gu, '')
+    .replace(/['’‘`]/g, '')
+    .replace(/&/g, ' and ')
+    .replace(/[^\p{L}\p{N}]+/gu, ' ')
+    .trim();
+}
+
+let cachedCityIndex: Map<string, readonly GeoCity[]> | null = null;
+
+function cityIndex(): Map<string, readonly GeoCity[]> {
+  if (cachedCityIndex) return cachedCityIndex;
+  const index = new Map<string, GeoCity[]>();
+  const seenByKey = new Map<string, Set<string>>();
+  for (const [countryCode, entries] of Object.entries(OUTBREAK_PLACES)) {
+    for (const entry of entries) {
+      const [name, lat, lng] = entry;
+      if (typeof name !== 'string' || typeof lat !== 'number' || typeof lng !== 'number') continue;
+      const key = normalizeCityKey(name);
+      if (key.length < 4 || CITY_LOOKUP_EXCLUDED.has(key)) continue;
+      let seen = seenByKey.get(key);
+      if (!seen) {
+        seen = new Set();
+        seenByKey.set(key, seen);
+      }
+      const dedupeKey = `${countryCode}:${lat}:${lng}`;
+      if (seen.has(dedupeKey)) continue;
+      seen.add(dedupeKey);
+      let bucket = index.get(key);
+      if (!bucket) {
+        bucket = [];
+        index.set(key, bucket);
+      }
+      bucket.push({ name, countryCode, lat, lng });
+    }
+  }
+  cachedCityIndex = index;
+  return index;
+}
+
+/**
+ * Cities and subnational places a question names, resolved to coordinates from
+ * the GeoNames gazetteer (`scripts/data/outbreak-places.json`). Country and
+ * region phrases are consumed first so multi-word country names ("New Zealand")
+ * and countries that share a city name ("Armenia", "Georgia") are never read as
+ * cities. When `scope` narrows the question to countries, multi-country city
+ * names keep only candidates inside those countries.
+ */
+export function resolveGeoCities(query: string, scope?: GeoScope | null): GeoCity[] {
+  const tokens = normalizeCityKey(query).split(' ').filter(Boolean);
+  if (tokens.length === 0) return [];
+  const scopedCodes = scope && hasGeoScope(scope)
+    ? new Set([
+      ...scope.countries.map((c) => c.code),
+      ...scope.regions.flatMap((r) => r.members.map((m) => m.code)),
+    ])
+    : null;
+  const index = cityIndex();
+  const out: GeoCity[] = [];
+  const seen = new Set<string>();
+  let matchedPhrases = 0;
+
+  for (let i = 0; i < tokens.length && matchedPhrases < MAX_SCOPE_CITIES;) {
+    let consumed = 0;
+    for (let n = Math.min(MAX_PHRASE_TOKENS, tokens.length - i); n >= 1; n -= 1) {
+      const raw = tokens.slice(i, i + n);
+      const phrase = raw.join(' ');
+      if (REGION_BY_PHRASE.has(phrase) || resolveCountryPhrase(raw, phrase) !== null) {
+        consumed = n;
+        break;
+      }
+      const candidates = index.get(phrase);
+      if (!candidates) continue;
+      const filtered = scopedCodes ? candidates.filter((c) => scopedCodes.has(c.countryCode)) : candidates;
+      for (const place of filtered) {
+        const key = `${place.countryCode}:${place.lat}:${place.lng}`;
+        if (!seen.has(key)) {
+          seen.add(key);
+          out.push(place);
+        }
+      }
+      if (filtered.length > 0) matchedPhrases += 1;
+      consumed = n;
+      break;
+    }
+    i += consumed || 1;
+  }
+  return out;
 }
 
 /**
