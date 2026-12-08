@@ -982,19 +982,45 @@ export const _prepareResumeRun = internalMutation({
       };
     }
     const now = Date.now();
-    if (run.needsReconciliation) {
-      if (!reconciledChunkResolution) {
+    if (run.needsReconciliation && !reconciledChunkResolution) {
+      return {
+        resumable: false as const,
+        reason: `needs_reconciliation:${run.lastError ?? "manual_reconciliation_required"}`,
+      };
+    }
+    for (const activeStatus of ["queued", "sending", "paused"] as const) {
+      const otherRuns = await ctx.db
+        .query("batchBroadcastRuns")
+        .withIndex("by_campaign_status", (q) =>
+          q.eq("campaignId", run.campaignId).eq("status", activeStatus),
+        )
+        .collect();
+      const conflict = otherRuns.find((other) => other.runId !== runId);
+      if (conflict) {
         return {
           resumable: false as const,
-          reason: `needs_reconciliation:${run.lastError ?? "manual_reconciliation_required"}`,
+          reason: `campaign_already_active:${conflict.runId}`,
         };
       }
+    }
+    if (
+      run.status === "sending" &&
+      run.activeLeaseExpiresAt !== undefined &&
+      run.activeLeaseExpiresAt > now
+    ) {
+      return { resumable: false as const, reason: "already_sending" };
+    }
+    let reconciledSentCount = 0;
+    let reconciledChunksProcessed = 0;
+    if (run.needsReconciliation) {
       const failedChunk = await ctx.db
         .query("batchBroadcastChunks")
         .withIndex("by_runId_status", (q) => q.eq("runId", runId).eq("status", "failed"))
         .first();
       if (failedChunk) {
         if (reconciledChunkResolution === "already_sent") {
+          reconciledSentCount = failedChunk.recipients.length;
+          reconciledChunksProcessed = 1;
           for (const recipient of failedChunk.recipients) {
             if (
               await isRecipientAccountDeleting(
@@ -1026,6 +1052,7 @@ export const _prepareResumeRun = internalMutation({
           }
           await ctx.db.patch(failedChunk._id, {
             status: "sent",
+            sentCount: failedChunk.sentCount + reconciledSentCount,
             recipients: [],
             completedAt: now,
           });
@@ -1043,33 +1070,13 @@ export const _prepareResumeRun = internalMutation({
         }
       }
     }
-    for (const activeStatus of ["queued", "sending", "paused"] as const) {
-      const otherRuns = await ctx.db
-        .query("batchBroadcastRuns")
-        .withIndex("by_campaign_status", (q) =>
-          q.eq("campaignId", run.campaignId).eq("status", activeStatus),
-        )
-        .collect();
-      const conflict = otherRuns.find((other) => other.runId !== runId);
-      if (conflict) {
-        return {
-          resumable: false as const,
-          reason: `campaign_already_active:${conflict.runId}`,
-        };
-      }
-    }
-    if (
-      run.status === "sending" &&
-      run.activeLeaseExpiresAt !== undefined &&
-      run.activeLeaseExpiresAt > now
-    ) {
-      return { resumable: false as const, reason: "already_sending" };
-    }
     await ctx.db.patch(run._id, {
       status: "sending",
       stopRequested: false,
       lastError: undefined,
       needsReconciliation: undefined,
+      sentCount: run.sentCount + reconciledSentCount,
+      chunksProcessed: run.chunksProcessed + reconciledChunksProcessed,
       activeLeaseId: leaseId,
       activeLeaseExpiresAt: now + LEASE_TTL_MS,
       updatedAt: now,
