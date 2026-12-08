@@ -713,6 +713,8 @@ describe('router-only blocks from a production snapshot', () => {
     const almaty = buildAirQuality(feed, input('What is the air quality in Almaty?'))!;
     assert.match(almaty, /\nStations matching the question first, then the highest readings worldwide:\n- Almaty Arena, Kazakhstan: AQI 263, [^\n]*\n- Almaty 2 t\/zh vokzaly, Kazakhstan: AQI 78, [^\n]*\n- HighStation11, Nepal: AQI 411, /);
     assert.doesNotMatch(almaty, /Astana Center/);
+    const almatyPossessive = buildAirQuality(feed, input("How is Almaty's air quality?"))!;
+    assert.match(almatyPossessive, /\nStations matching the question first, then the highest readings worldwide:\n- Almaty Arena, Kazakhstan: AQI 263, [^\n]*\n- Almaty 2 t\/zh vokzaly, Kazakhstan: AQI 78, /);
 
     // Four-letter cities (including diacritics and names excluded from news-places) match by coordinates.
     for (const [question, expected] of [

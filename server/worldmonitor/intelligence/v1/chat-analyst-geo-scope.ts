@@ -555,7 +555,17 @@ export function resolveGeoCities(query: string, scope?: GeoScope | null): GeoCit
         consumed = n;
         break;
       }
-      const candidates = index.get(phrase);
+      let candidates = index.get(phrase);
+      if (!candidates && phrase.endsWith('s') && phrase.length >= 5) {
+        // `normalizePhrase` strips apostrophes before calling us, turning "Almaty's" into "almatys".
+        const stem = phrase.slice(0, -1);
+        const stemTokens = stem.split(' ');
+        if (REGION_BY_PHRASE.has(stem) || resolveCountryPhrase(stemTokens, stem) !== null) {
+          consumed = n;
+          break;
+        }
+        candidates = index.get(stem);
+      }
       if (!candidates) continue;
       const filtered = scopedCodes ? candidates.filter((c) => scopedCodes.has(c.countryCode)) : candidates;
       if (filtered.length > 0) matches.push({ start: i, end: i + n, candidates: filtered });
