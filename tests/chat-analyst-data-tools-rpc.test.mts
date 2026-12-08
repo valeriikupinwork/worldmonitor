@@ -314,6 +314,9 @@ describe('#12114 blocks from a production snapshot', () => {
     const china = buildOilTrade([payload('energy:oil-trade-series:v1'), null], input('Where does China get its crude from?'))!;
     assert.match(china, /China: no list of the countries that supply its crude is held here, so its suppliers cannot be named or ranked from these figures\./);
     assert.doesNotMatch(body, /no list of the countries that supply/);
+    // An exporter's own row answers for it, and a series that did not load is not a list that does not exist.
+    assert.doesNotMatch(buildOilTrade([payload('energy:oil-trade-series:v1'), null], input('How much oil does Saudi Arabia export?'))!, /no list of the countries that supply/);
+    assert.doesNotMatch(buildOilTrade([null, payload('energy:jodi-oil:v1:IN')], input('Where does India get its crude from?'))!, /no list of the countries that supply/);
     assert.equal(buildOilTrade([null], input('oil')), null);
   });
 
@@ -571,7 +574,10 @@ describe('#12114 blocks from a production snapshot', () => {
     assert.match(body, /^Words and names in far more news headlines than usual: stories of the last 2 hours against the \d+ hours before, over [\d,]+ stories/);
     assert.match(body, /A term is listed when at least 5 stories carry it/);
     // The count of terms comes before the rows, which the size limit can cut short.
-    assert.ok(body.includes(`\n${result.spikes.length} terms pass that test right now:\n- `));
+    // The reader returns ten terms at most, so ten is a floor and fewer is a count.
+    assert.equal(result.spikes.length, 10, 'the snapshot holds a full list');
+    assert.ok(body.includes('\nAt least 10 terms pass that test right now. No more than 10 are read, so more may pass:\n- '));
+    assert.ok(buildKeywordSpikes({ result: { ...result, spikes: result.spikes.slice(0, 4) }, takedowns: null }, input('spikes'))!.includes('\n4 terms pass that test right now:\n- '));
     assert.match(buildKeywordSpikes({ result: { ...result, spikes: result.spikes.slice(0, 1) }, takedowns: null }, input('spikes'))!, /\n1 term passes that test right now:\n- /);
     const first = result.spikes[0];
     assert.match(body, new RegExp(`- ${first.term}: ${first.count} stories, ${first.multiplier.toFixed(1)} times its usual rate, ${first.uniqueSources} publishers\\. One headline: "`));

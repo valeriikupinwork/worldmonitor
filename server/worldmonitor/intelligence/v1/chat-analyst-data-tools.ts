@@ -1667,9 +1667,12 @@ export function buildOilTrade(payloads: readonly unknown[], input: DatasetBuildI
       const reading = buyer ? latestMonthly(buyer.crudeKbd, clean(e.to, 7)) : null;
       return reading ? [{ name: clean(e.name, 30) || countryName(e.iso2), reading }] : [];
     }).sort((a, b) => b.reading.value - a.reading.value);
-    // Not every importer is in the series. Unsaid, the answer named suppliers from memory.
     if (suppliers.length === 0) {
-      lines.push(`${country.label}: no list of the countries that supply its crude is held here, so its suppliers cannot be named or ranked from these figures.`);
+      // Not every importer is in the series. Unsaid, the answer named suppliers from memory.
+      // Said only when the series was read, and not of an exporter, whose own row answers for it.
+      if (exporters.length > 0 && !namedExporters.some((e) => iso2(e.iso2) === country.code)) {
+        lines.push(`${country.label}: no list of the countries that supply its crude is held here, so its suppliers cannot be named or ranked from these figures.`);
+      }
       continue;
     }
     lines.push(`Crude that ${country.label} declared importing from the exporters in the series, by supplier, from UN Comtrade: ${suppliers.slice(0, 8).map((s) => `${s.name} ${kbd(s.reading)}`).join(', ')}.`
@@ -2029,7 +2032,10 @@ export function buildKeywordSpikes(payload: unknown, input: DatasetBuildInput): 
   }
   const { ordered } = namedFirst(spikes, input.question, (s) => clean(s.term, 40), ['keywords', 'keyword', 'spiking', 'spike', 'spikes', 'news', 'terms', 'trending']);
   // The count comes first: with only the closing "7 of 10", four of four answers said seven terms were spiking.
-  lines.push(`${plural(spikes.length, 'term')} ${spikes.length === 1 ? 'passes' : 'pass'} that test right now:`);
+  // A full list is the reader's limit, not a count of every term that passes.
+  lines.push(spikes.length >= KEYWORD_SPIKE_ROWS
+    ? `At least ${spikes.length} terms pass that test right now. No more than ${KEYWORD_SPIKE_ROWS} are read, so more may pass:`
+    : `${plural(spikes.length, 'term')} ${spikes.length === 1 ? 'passes' : 'pass'} that test right now:`);
   return fitRows(lines, ordered.map((s) => {
     const rate = num(s.multiplier);
     const publishers = num(s.uniqueSources);
