@@ -37,6 +37,11 @@ export const DEFAULT_COMPLAINT_KILL_THRESHOLD = 0.0008;
 const SOURCE_PAGE_SIZE = 200;
 const MAX_SCAN_PAGES_PER_MUTATION = 5;
 const DEFAULT_MAX_CHUNKS_PER_INVOCATION = 50;
+const LEASE_TTL_MS = 15 * 60_000;
+
+function makeLeaseId(): string {
+  return `lease-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+}
 
 let testTransportFactory: (() => BroadcastBatchTransport) | null = null;
 let testPacingSleep: ((ms: number) => Promise<void>) | null = null;
@@ -161,6 +166,23 @@ async function isRecipientAccountDeleting(
   return await isAccountDeleting(ctx, linkedUser.userId);
 }
 
+async function doesSourceRecipientExist(
+  ctx: QueryCtx | MutationCtx,
+  targetType: "user" | "registration",
+  targetId: string,
+): Promise<boolean> {
+  if (targetType === "registration") {
+    const docId = ctx.db.normalizeId("registrations", targetId);
+    if (!docId) return false;
+    return (await ctx.db.get(docId)) !== null;
+  }
+  const user = await ctx.db
+    .query("users")
+    .withIndex("by_userId", (q) => q.eq("userId", targetId))
+    .first();
+  return user !== null;
+}
+
 type CandidateRecipient = {
   normalizedEmail: string;
   targetType: "user" | "registration";
@@ -278,6 +300,7 @@ export const _scanDryRunPage = internalQuery({
 export const _createBatchRun = internalMutation({
   args: {
     runId: v.string(),
+    leaseId: v.string(),
     campaignId: v.string(),
     waveId: v.string(),
     source: v.union(v.literal("registrations"), v.literal("users")),
@@ -302,9 +325,32 @@ export const _createBatchRun = internalMutation({
     if (existing) {
       throw new Error(`[batchRunner] runId already exists: ${args.runId}`);
     }
+    const existingWave = await ctx.db
+      .query("batchBroadcastRuns")
+      .withIndex("by_waveId", (q) => q.eq("waveId", args.waveId))
+      .first();
+    if (existingWave) {
+      throw new Error(
+        `[batchRunner] waveId already used by run ${existingWave.runId}: ${args.waveId}`,
+      );
+    }
+    for (const activeStatus of ["queued", "sending", "paused"] as const) {
+      const activeRun = await ctx.db
+        .query("batchBroadcastRuns")
+        .withIndex("by_campaign_status", (q) =>
+          q.eq("campaignId", args.campaignId).eq("status", activeStatus),
+        )
+        .first();
+      if (activeRun) {
+        throw new Error(
+          `[batchRunner] campaign ${args.campaignId} already has active run ${activeRun.runId} (${activeStatus})`,
+        );
+      }
+    }
     const now = Date.now();
+    const { leaseId, ...runFields } = args;
     await ctx.db.insert("batchBroadcastRuns", {
-      ...args,
+      ...runFields,
       status: "queued",
       stopRequested: false,
       nextChunkIndex: 0,
@@ -316,6 +362,8 @@ export const _createBatchRun = internalMutation({
       skippedDuplicateCount: 0,
       rejectedCount: 0,
       chunksProcessed: 0,
+      activeLeaseId: leaseId,
+      activeLeaseExpiresAt: now + LEASE_TTL_MS,
       createdAt: now,
       updatedAt: now,
     });
@@ -323,9 +371,34 @@ export const _createBatchRun = internalMutation({
   },
 });
 
+export const _markChunkDispatched = internalMutation({
+  args: {
+    runId: v.string(),
+    leaseId: v.string(),
+    chunkDocId: v.id("batchBroadcastChunks"),
+  },
+  handler: async (ctx, { runId, leaseId, chunkDocId }) => {
+    const run = await ctx.db
+      .query("batchBroadcastRuns")
+      .withIndex("by_runId", (q) => q.eq("runId", runId))
+      .first();
+    if (!run || run.activeLeaseId !== leaseId || run.stopRequested) {
+      return { ok: false as const };
+    }
+    const chunk = await ctx.db.get(chunkDocId);
+    if (!chunk || chunk.status !== "pending") {
+      return { ok: false as const };
+    }
+    if (chunk.dispatchedAt === undefined) {
+      await ctx.db.patch(chunkDocId, { dispatchedAt: Date.now() });
+    }
+    return { ok: true as const };
+  },
+});
+
 export const _prepareOrLoadNextChunk = internalMutation({
-  args: { runId: v.string() },
-  handler: async (ctx, { runId }) => {
+  args: { runId: v.string(), leaseId: v.string() },
+  handler: async (ctx, { runId, leaseId }) => {
     const run = await ctx.db
       .query("batchBroadcastRuns")
       .withIndex("by_runId", (q) => q.eq("runId", runId))
@@ -333,22 +406,33 @@ export const _prepareOrLoadNextChunk = internalMutation({
     if (!run) {
       return { action: "missing" as const };
     }
+    const now = Date.now();
     if (run.stopRequested || run.status === "stopped") {
       if (run.status !== "stopped") {
-        await ctx.db.patch(run._id, { status: "stopped", updatedAt: Date.now() });
+        await ctx.db.patch(run._id, {
+          status: "stopped",
+          activeLeaseId: undefined,
+          activeLeaseExpiresAt: undefined,
+          updatedAt: now,
+        });
       }
       return { action: "stopped" as const, reason: run.stopReason ?? "stop_requested" };
     }
     if (run.status === "killed" || run.status === "completed") {
       return { action: "terminal" as const, status: run.status };
     }
-
-    if (run.status === "queued" || run.status === "paused") {
-      await ctx.db.patch(run._id, { status: "sending", updatedAt: Date.now() });
+    if (run.activeLeaseId !== leaseId) {
+      return { action: "lease_lost" as const };
     }
 
+    await ctx.db.patch(run._id, {
+      ...(run.status === "queued" || run.status === "paused" ? { status: "sending" as const } : {}),
+      activeLeaseExpiresAt: now + LEASE_TTL_MS,
+      updatedAt: now,
+    });
+
     // Resume an already-persisted pending chunk first (crash/retry safety).
-    // Re-check emailSuppressions, accountDeletions, and stamps right before send.
+    // Re-check emailSuppressions, accountDeletions, source existence, and stamps right before send.
     const pendingChunk = await ctx.db
       .query("batchBroadcastChunks")
       .withIndex("by_runId_status", (q) => q.eq("runId", runId).eq("status", "pending"))
@@ -370,12 +454,13 @@ export const _prepareOrLoadNextChunk = internalMutation({
           continue;
         }
         if (
-          await isRecipientAccountDeleting(
+          (await isRecipientAccountDeleting(
             ctx,
             recipient.targetType,
             recipient.targetId,
             recipient.normalizedEmail,
-          )
+          )) ||
+          !(await doesSourceRecipientExist(ctx, recipient.targetType, recipient.targetId))
         ) {
           newlyDeleting++;
           continue;
@@ -384,6 +469,29 @@ export const _prepareOrLoadNextChunk = internalMutation({
       }
 
       if (newlySuppressed > 0 || newlyDeleting > 0 || newlyDuplicate > 0) {
+        // If this chunk was already dispatched to Resend before an unknown crash,
+        // changing the idempotency key would cause Resend to email remaining
+        // recipients a second time. Halt safely for operator verification.
+        if (pendingChunk.dispatchedAt !== undefined) {
+          const reason = `ambiguous_chunk_with_opt_out: chunk ${pendingChunk.chunkIndex} was already dispatched before recipients changed; verify in Resend before resuming`;
+          await ctx.db.patch(pendingChunk._id, {
+            status: "failed",
+            recipients: [],
+            completedAt: now,
+          });
+          await ctx.db.patch(run._id, {
+            status: "failed",
+            lastError: reason,
+            activeLeaseId: undefined,
+            activeLeaseExpiresAt: undefined,
+            skippedSuppressedCount: run.skippedSuppressedCount + newlySuppressed,
+            skippedDeletingCount: run.skippedDeletingCount + newlyDeleting,
+            skippedDuplicateCount: run.skippedDuplicateCount + newlyDuplicate,
+            updatedAt: now,
+          });
+          return { action: "terminal" as const, status: "failed" as const };
+        }
+
         const nextRecheckSeq = (pendingChunk.recheckSeq ?? 0) + 1;
         const baseKey = buildChunkIdempotencyKey(runId, pendingChunk.chunkIndex);
         const derivedKey = `${baseKey}:r${nextRecheckSeq}`;
@@ -391,14 +499,14 @@ export const _prepareOrLoadNextChunk = internalMutation({
           skippedSuppressedCount: run.skippedSuppressedCount + newlySuppressed,
           skippedDeletingCount: run.skippedDeletingCount + newlyDeleting,
           skippedDuplicateCount: run.skippedDuplicateCount + newlyDuplicate,
-          updatedAt: Date.now(),
+          updatedAt: now,
         });
         if (filtered.length === 0) {
           await ctx.db.patch(pendingChunk._id, {
             recipients: [],
             status: "sent",
-            sentCount: 0,
-            completedAt: Date.now(),
+            sentCount: pendingChunk.sentCount,
+            completedAt: now,
             recheckSeq: nextRecheckSeq,
           });
           return { action: "continue" as const };
@@ -429,6 +537,14 @@ export const _prepareOrLoadNextChunk = internalMutation({
             chunksProcessed: run.chunksProcessed,
           },
         };
+      }
+
+      if (pendingChunk.recipients.length === 0) {
+        await ctx.db.patch(pendingChunk._id, {
+          status: "sent",
+          completedAt: now,
+        });
+        return { action: "continue" as const };
       }
 
       return {
@@ -537,7 +653,6 @@ export const _prepareOrLoadNextChunk = internalMutation({
       if (sourceExhausted) break;
     }
 
-    const now = Date.now();
     if (picked.length === 0) {
       await ctx.db.patch(run._id, {
         sourceCursor: cursor ?? undefined,
@@ -547,6 +662,9 @@ export const _prepareOrLoadNextChunk = internalMutation({
         skippedDeletingCount: run.skippedDeletingCount + skippedDeleting,
         skippedDuplicateCount: run.skippedDuplicateCount + skippedDuplicate,
         status: sourceExhausted ? "completed" : "sending",
+        ...(sourceExhausted
+          ? { activeLeaseId: undefined, activeLeaseExpiresAt: undefined }
+          : {}),
         updatedAt: now,
       });
       return sourceExhausted
@@ -603,20 +721,50 @@ export const _prepareOrLoadNextChunk = internalMutation({
 });
 
 export const _isRunActive = internalQuery({
-  args: { runId: v.string() },
-  handler: async (ctx, { runId }) => {
+  args: {
+    runId: v.string(),
+    leaseId: v.string(),
+    recipients: v.array(
+      v.object({
+        normalizedEmail: v.string(),
+        targetType: v.union(v.literal("user"), v.literal("registration")),
+        targetId: v.string(),
+      }),
+    ),
+  },
+  handler: async (ctx, { runId, leaseId, recipients }) => {
     const run = await ctx.db
       .query("batchBroadcastRuns")
       .withIndex("by_runId", (q) => q.eq("runId", runId))
       .first();
-    if (!run) return false;
-    return !run.stopRequested && (run.status === "queued" || run.status === "sending");
+    if (!run || run.activeLeaseId !== leaseId) return false;
+    if (run.stopRequested || (run.status !== "queued" && run.status !== "sending")) {
+      return false;
+    }
+    for (const recipient of recipients) {
+      if (await isEmailSuppressedForMarketing(ctx, recipient.normalizedEmail)) {
+        return false;
+      }
+      if (
+        (await isRecipientAccountDeleting(
+          ctx,
+          recipient.targetType,
+          recipient.targetId,
+          recipient.normalizedEmail,
+        )) ||
+        !(await doesSourceRecipientExist(ctx, recipient.targetType, recipient.targetId))
+      ) {
+        return false;
+      }
+    }
+    return true;
   },
 });
 
 export const _completeBatchChunk = internalMutation({
   args: {
     runId: v.string(),
+    leaseId: v.string(),
     chunkDocId: v.id("batchBroadcastChunks"),
     sentEmails: v.array(v.string()),
     rejectedEmails: v.array(v.string()),
@@ -627,11 +775,15 @@ export const _completeBatchChunk = internalMutation({
       .query("batchBroadcastRuns")
       .withIndex("by_runId", (q) => q.eq("runId", args.runId))
       .first();
-    if (!run) return;
+    if (!run || run.activeLeaseId !== args.leaseId) return;
+    const chunk = await ctx.db.get(args.chunkDocId);
+    if (!chunk || chunk.status !== "pending") return;
     const now = Date.now();
 
+    const handled = new Set<string>();
     for (const email of args.sentEmails) {
       const normalizedEmail = email.trim().toLowerCase();
+      handled.add(normalizedEmail);
       const existingStamp = await ctx.db
         .query("batchBroadcastStamps")
         .withIndex("by_campaign_email", (q) =>
@@ -651,6 +803,7 @@ export const _completeBatchChunk = internalMutation({
 
     for (const email of args.rejectedEmails) {
       const normalizedEmail = email.trim().toLowerCase();
+      handled.add(normalizedEmail);
       const existing = await ctx.db
         .query("emailSuppressions")
         .withIndex("by_normalized_email", (q) => q.eq("normalizedEmail", normalizedEmail))
@@ -671,13 +824,43 @@ export const _completeBatchChunk = internalMutation({
       }
     }
 
-    const chunkStatus =
-      args.rejectedEmails.length > 0 || args.withdrawn ? "partial" : "sent";
+    const remainingRecipients = chunk.recipients.filter(
+      (r) => !handled.has(r.normalizedEmail),
+    );
+    const totalChunkSent = chunk.sentCount + args.sentEmails.length;
+    const totalChunkRejected = chunk.rejectedCount + args.rejectedEmails.length;
+
+    if (args.withdrawn && remainingRecipients.length > 0) {
+      const nextRecheckSeq = (chunk.recheckSeq ?? 0) + 1;
+      const baseKey = buildChunkIdempotencyKey(args.runId, chunk.chunkIndex);
+      await ctx.db.patch(args.chunkDocId, {
+        status: "pending",
+        recipients: remainingRecipients,
+        sentCount: totalChunkSent,
+        rejectedCount: totalChunkRejected,
+        recheckSeq: nextRecheckSeq,
+        idempotencyKey: `${baseKey}:r${nextRecheckSeq}`,
+        dispatchedAt: undefined,
+      });
+      await ctx.db.patch(run._id, {
+        sentCount: run.sentCount + args.sentEmails.length,
+        rejectedCount: run.rejectedCount + args.rejectedEmails.length,
+        status: "stopped",
+        activeLeaseId: undefined,
+        activeLeaseExpiresAt: undefined,
+        updatedAt: now,
+      });
+      return;
+    }
+
+    const chunkStatus = totalChunkRejected > 0 ? "partial" : "sent";
+    const stopping = args.withdrawn || run.stopRequested;
 
     await ctx.db.patch(args.chunkDocId, {
       status: chunkStatus,
-      sentCount: args.sentEmails.length,
-      rejectedCount: args.rejectedEmails.length,
+      recipients: [],
+      sentCount: totalChunkSent,
+      rejectedCount: totalChunkRejected,
       completedAt: now,
     });
 
@@ -685,7 +868,10 @@ export const _completeBatchChunk = internalMutation({
       sentCount: run.sentCount + args.sentEmails.length,
       rejectedCount: run.rejectedCount + args.rejectedEmails.length,
       chunksProcessed: run.chunksProcessed + 1,
-      status: args.withdrawn || run.stopRequested ? "stopped" : run.status,
+      status: stopping ? "stopped" : run.status,
+      ...(stopping
+        ? { activeLeaseId: undefined, activeLeaseExpiresAt: undefined }
+        : { activeLeaseExpiresAt: now + LEASE_TTL_MS }),
       updatedAt: now,
     });
   },
@@ -702,6 +888,8 @@ export const _markRunKilled = internalMutation({
     await ctx.db.patch(run._id, {
       status: "killed",
       killGateReason: reason,
+      activeLeaseId: undefined,
+      activeLeaseExpiresAt: undefined,
       updatedAt: Date.now(),
     });
   },
@@ -718,14 +906,16 @@ export const _markRunFailed = internalMutation({
     await ctx.db.patch(run._id, {
       status: "failed",
       lastError: error.slice(0, 500),
+      activeLeaseId: undefined,
+      activeLeaseExpiresAt: undefined,
       updatedAt: Date.now(),
     });
   },
 });
 
 export const _prepareResumeRun = internalMutation({
-  args: { runId: v.string() },
-  handler: async (ctx, { runId }) => {
+  args: { runId: v.string(), leaseId: v.string() },
+  handler: async (ctx, { runId, leaseId }) => {
     const run = await ctx.db
       .query("batchBroadcastRuns")
       .withIndex("by_runId", (q) => q.eq("runId", runId))
@@ -742,11 +932,21 @@ export const _prepareResumeRun = internalMutation({
         reason: `killed:${run.killGateReason ?? "kill_gate_tripped"}`,
       };
     }
+    const now = Date.now();
+    if (
+      run.status === "sending" &&
+      run.activeLeaseExpiresAt !== undefined &&
+      run.activeLeaseExpiresAt > now
+    ) {
+      return { resumable: false as const, reason: "already_sending" };
+    }
     await ctx.db.patch(run._id, {
       status: "sending",
       stopRequested: false,
       lastError: undefined,
-      updatedAt: Date.now(),
+      activeLeaseId: leaseId,
+      activeLeaseExpiresAt: now + LEASE_TTL_MS,
+      updatedAt: now,
     });
     return { resumable: true as const };
   },
@@ -826,16 +1026,22 @@ async function checkMidWaveKillGate(
   const stats = await ctx.runAction(internal.broadcast.metrics.getBroadcastStats, {
     broadcastId: args.waveId,
   });
-  if (stats.bounceRate !== null && stats.bounceRate > args.bounceKillThreshold) {
+  const bouncedCount = stats.counts["email.bounced"] ?? 0;
+  const complainedCount = stats.counts["email.complained"] ?? 0;
+  const effectiveBounceRate =
+    stats.bounceRate !== null ? stats.bounceRate : bouncedCount > 0 ? 1 : null;
+  if (effectiveBounceRate !== null && effectiveBounceRate > args.bounceKillThreshold) {
     return {
       tripped: true,
-      reason: `bounce_rate_${(stats.bounceRate * 100).toFixed(2)}%_exceeded_${(args.bounceKillThreshold * 100).toFixed(2)}%`,
+      reason: `bounce_rate_${(effectiveBounceRate * 100).toFixed(2)}%_exceeded_${(args.bounceKillThreshold * 100).toFixed(2)}%`,
     };
   }
-  if (stats.complaintRate !== null && stats.complaintRate > args.complaintKillThreshold) {
+  const effectiveComplaintRate =
+    stats.complaintRate !== null ? stats.complaintRate : complainedCount > 0 ? 1 : null;
+  if (effectiveComplaintRate !== null && effectiveComplaintRate > args.complaintKillThreshold) {
     return {
       tripped: true,
-      reason: `complaint_rate_${(stats.complaintRate * 100).toFixed(3)}%_exceeded_${(args.complaintKillThreshold * 100).toFixed(3)}%`,
+      reason: `complaint_rate_${(effectiveComplaintRate * 100).toFixed(3)}%_exceeded_${(args.complaintKillThreshold * 100).toFixed(3)}%`,
     };
   }
   return { tripped: false };
@@ -884,6 +1090,7 @@ async function buildBatchMessages(args: {
 async function runChunkLoop(
   ctx: ActionCtx,
   runId: string,
+  leaseId: string,
   maxChunksPerInvocation: number,
 ): Promise<{
   status: string;
@@ -897,11 +1104,14 @@ async function runChunkLoop(
   for (let step = 0; step < maxChunksPerInvocation; step++) {
     const next = await ctx.runMutation(
       internal.broadcast.batchRunner._prepareOrLoadNextChunk,
-      { runId },
+      { runId, leaseId },
     );
 
     if (next.action === "missing") {
       return { status: "missing", chunksSentThisInvocation, scheduledContinuation: false };
+    }
+    if (next.action === "lease_lost") {
+      return { status: "lease_lost", chunksSentThisInvocation, scheduledContinuation: false };
     }
     if (next.action === "stopped") {
       return { status: "stopped", chunksSentThisInvocation, scheduledContinuation: false };
@@ -955,13 +1165,25 @@ async function runChunkLoop(
         textTemplate: runSnapshot.textTemplate,
       });
 
+      const dispatchClaim = await ctx.runMutation(
+        internal.broadcast.batchRunner._markChunkDispatched,
+        { runId, leaseId, chunkDocId: next.chunkDocId },
+      );
+      if (!dispatchClaim.ok) {
+        return { status: "stopped", chunksSentThisInvocation, scheduledContinuation: false };
+      }
+
       const result = await sendChunkWithBisect({
         transport,
         messages,
         baseIdempotencyKey: next.idempotencyKey,
         pacer,
         stillWanted: () =>
-          ctx.runQuery(internal.broadcast.batchRunner._isRunActive, { runId }),
+          ctx.runQuery(internal.broadcast.batchRunner._isRunActive, {
+            runId,
+            leaseId,
+            recipients: next.recipients,
+          }),
       });
 
       for (const rejected of result.rejected) {
@@ -972,6 +1194,7 @@ async function runChunkLoop(
 
       await ctx.runMutation(internal.broadcast.batchRunner._completeBatchChunk, {
         runId,
+        leaseId,
         chunkDocId: next.chunkDocId,
         sentEmails: result.sent.map((entry) => entry.email),
         rejectedEmails: result.rejected.map((entry) => entry.email),
@@ -996,7 +1219,7 @@ async function runChunkLoop(
   await ctx.scheduler.runAfter(
     0,
     internal.broadcast.batchRunner.processBatchWaveChunks,
-    { runId, maxChunksPerInvocation },
+    { runId, leaseId, maxChunksPerInvocation },
   );
   return { status: "sending", chunksSentThisInvocation, scheduledContinuation: true };
 }
@@ -1004,11 +1227,12 @@ async function runChunkLoop(
 export const processBatchWaveChunks = internalAction({
   args: {
     runId: v.string(),
+    leaseId: v.string(),
     maxChunksPerInvocation: v.optional(v.number()),
   },
   handler: async (ctx, args) => {
     const limit = Math.max(1, args.maxChunksPerInvocation ?? DEFAULT_MAX_CHUNKS_PER_INVOCATION);
-    return await runChunkLoop(ctx, args.runId, limit);
+    return await runChunkLoop(ctx, args.runId, args.leaseId, limit);
   },
 });
 
@@ -1054,9 +1278,11 @@ export const startBatchBroadcast = internalAction({
     );
     const bounceKillThreshold = args.bounceKillThreshold ?? DEFAULT_BOUNCE_KILL_THRESHOLD;
     const complaintKillThreshold = args.complaintKillThreshold ?? DEFAULT_COMPLAINT_KILL_THRESHOLD;
+    const canonicalCampaignId = sanitizeResendTagValue(args.campaignId);
+    const canonicalWaveId = sanitizeResendTagValue(args.waveId);
     const sampleTags = [
-      { name: "campaign_id", value: sanitizeResendTagValue(args.campaignId) },
-      { name: "wave_id", value: sanitizeResendTagValue(args.waveId) },
+      { name: "campaign_id", value: canonicalCampaignId },
+      { name: "wave_id", value: canonicalWaveId },
     ];
 
     if (dryRun) {
@@ -1085,7 +1311,7 @@ export const startBatchBroadcast = internalAction({
           isDone: boolean;
           continueCursor: string;
         } = await ctx.runQuery(internal.broadcast.batchRunner._scanDryRunPage, {
-          campaignId: args.campaignId,
+          campaignId: canonicalCampaignId,
           source: args.source,
           cursor,
           remainingCap,
@@ -1109,8 +1335,8 @@ export const startBatchBroadcast = internalAction({
 
       return {
         dryRun: true as const,
-        campaignId: args.campaignId,
-        waveId: args.waveId,
+        campaignId: canonicalCampaignId,
+        waveId: canonicalWaveId,
         source: args.source,
         from,
         replyTo,
@@ -1126,11 +1352,13 @@ export const startBatchBroadcast = internalAction({
       };
     }
 
-    const runId = `batch-${sanitizeResendTagValue(args.campaignId)}-${sanitizeResendTagValue(args.waveId)}-${Date.now()}`;
+    const runId = `batch-${canonicalCampaignId}-${canonicalWaveId}-${Date.now()}`;
+    const leaseId = makeLeaseId();
     await ctx.runMutation(internal.broadcast.batchRunner._createBatchRun, {
       runId,
-      campaignId: args.campaignId,
-      waveId: args.waveId,
+      leaseId,
+      campaignId: canonicalCampaignId,
+      waveId: canonicalWaveId,
       source: args.source,
       from,
       replyTo,
@@ -1149,6 +1377,7 @@ export const startBatchBroadcast = internalAction({
     const loopResult = await runChunkLoop(
       ctx,
       runId,
+      leaseId,
       Math.max(1, args.maxChunksPerInvocation ?? DEFAULT_MAX_CHUNKS_PER_INVOCATION),
     );
     return {
@@ -1229,9 +1458,11 @@ export const resumeBatchBroadcast = internalAction({
         ...status,
       };
     }
+    const leaseId = makeLeaseId();
     const prep: { resumable: true } | { resumable: false; reason: string } =
       await ctx.runMutation(internal.broadcast.batchRunner._prepareResumeRun, {
         runId: args.runId,
+        leaseId,
       });
     if (!prep.resumable) {
       return {
@@ -1245,6 +1476,7 @@ export const resumeBatchBroadcast = internalAction({
     const loopResult = await runChunkLoop(
       ctx,
       args.runId,
+      leaseId,
       Math.max(1, args.maxChunksPerInvocation ?? DEFAULT_MAX_CHUNKS_PER_INVOCATION),
     );
     return {

@@ -90,6 +90,7 @@
 *Could not find public function for 'broadcast/batchRunner:_completeBatchChunk'*
 *Could not find public function for 'broadcast/batchRunner:_createBatchRun'*
 *Could not find public function for 'broadcast/batchRunner:_isRunActive'*
+*Could not find public function for 'broadcast/batchRunner:_markChunkDispatched'*
 *Could not find public function for 'broadcast/batchRunner:_markRunFailed'*
 *Could not find public function for 'broadcast/batchRunner:_markRunKilled'*
 *Could not find public function for 'broadcast/batchRunner:_prepareOrLoadNextChunk'*
