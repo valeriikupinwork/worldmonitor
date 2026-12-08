@@ -575,23 +575,26 @@ export function resolveGeoCities(query: string, scope?: GeoScope | null): GeoCit
     i += consumed || 1;
   }
 
+  // Adjacent places that share a country ("London, Ontario" or "London, Manchester")
+  // narrow each other to their shared countries without dropping either place from a list.
+  for (let k = 0; k + 1 < matches.length; k += 1) {
+    const cur = matches[k]!;
+    const next = matches[k + 1]!;
+    if (cur.end !== next.start) continue;
+    const nextCountries = new Set(next.candidates.map((c) => c.countryCode));
+    const shared = new Set(cur.candidates.map((c) => c.countryCode).filter((cc) => nextCountries.has(cc)));
+    if (shared.size === 0) continue;
+    const narrowedCur = cur.candidates.filter((c) => shared.has(c.countryCode));
+    const narrowedNext = next.candidates.filter((c) => shared.has(c.countryCode));
+    if (narrowedCur.length > 0) matches[k] = { ...cur, candidates: narrowedCur };
+    if (narrowedNext.length > 0) matches[k + 1] = { ...next, candidates: narrowedNext };
+  }
+
   const out: GeoCity[] = [];
   const seen = new Set<string>();
   let matchedPhrases = 0;
   for (let k = 0; k < matches.length && matchedPhrases < MAX_SCOPE_CITIES; k += 1) {
-    let candidates = matches[k]!.candidates;
-    const next = matches[k + 1];
-    // An immediately adjacent place ("London, Ontario") that narrows a multi-country
-    // city acts as its qualifier rather than a second city lookup.
-    if (next && matches[k]!.end === next.start) {
-      const nextCountries = new Set(next.candidates.map((c) => c.countryCode));
-      const narrowed = candidates.filter((c) => nextCountries.has(c.countryCode));
-      if (narrowed.length > 0 && narrowed.length < candidates.length) {
-        candidates = narrowed;
-        k += 1;
-      }
-    }
-    for (const place of candidates) {
+    for (const place of matches[k]!.candidates) {
       const key = `${place.countryCode}:${place.lat}:${place.lng}`;
       if (!seen.has(key)) {
         seen.add(key);
