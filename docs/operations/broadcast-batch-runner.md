@@ -37,6 +37,7 @@ npx convex run --prod broadcast/batchRunner:startBatchBroadcast '{
 ```
 
 Verify from the output:
+
 - `from` is `WorldMonitor <news@mail.worldmonitor.app>`
 - `replyTo` is `support@worldmonitor.app`
 - `eligibleCount`, `skippedInvalidCount`, `skippedSuppressedCount`, `skippedDeletingCount`, and `estimatedChunks` match expectations.
