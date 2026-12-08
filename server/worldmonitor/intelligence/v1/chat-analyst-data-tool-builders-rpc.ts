@@ -438,8 +438,11 @@ function jodiBalanceLines(label: string, jodi: Row): string[] {
   const net = imports !== null && exports !== null && imports !== exports
     ? ` (a net crude ${imports > exports ? 'importer' : 'exporter'} by ${int(Math.abs(imports - exports))} kb/d)`
     : '';
+  // Left to the model, the share was worked out against production plus imports and labelled as refinery intake.
+  const intake = num(crude.refineryIntakeKbd);
+  const share = imports !== null && intake !== null && intake > 0 ? ` Crude imports equal ${Math.round((imports / intake) * 100)}% of refinery intake.` : '';
   return [
-    `${label}, its own report to JODI for ${month}: crude oil imports ${figure(crude.importsKbd)}, crude exports ${figure(crude.exportsKbd)}${net}, crude production ${figure(crude.productionKbd)}, refinery intake ${figure(crude.refineryIntakeKbd)}.`,
+    `${label}, its own report to JODI for ${month}: crude oil imports ${figure(crude.importsKbd)}, crude exports ${figure(crude.exportsKbd)}${net}, crude production ${figure(crude.productionKbd)}, refinery intake ${figure(crude.refineryIntakeKbd)}.${share}`,
     `${label}, six main refined products together for ${month}: demand ${sum('demandKbd')}, imports ${sum('importsKbd')}, exports ${sum('exportsKbd')}.`,
   ];
 }
