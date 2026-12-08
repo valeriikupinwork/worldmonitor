@@ -255,6 +255,15 @@ describe('#12114 blocks from a production snapshot', () => {
     assert.equal(buildGoldMarket(null, null, null, null, input('gold')), null);
   });
 
+  it('gold: without the reserve snapshot, says the fund and futures figures are not central-bank buying', () => {
+    // The reserve line carries the "no purchases or sales" caveat. With that part missing, two of four answers
+    // read central-bank selling into the fund holdings and the price.
+    const body = buildGoldMarket(payload('market:gold-extended:v1'), null, payload('market:gold-etf-flows:v1'), payload('market:cot:v1'), input('How much gold are central banks buying?'))!;
+    assert.match(body, /The price, the fund's holdings and the futures positions are other investors' moves\. They do not show central-bank buying or selling\./);
+    const full = ['market:gold-extended:v1', 'market:gold-cb-reserves:v1', 'market:gold-etf-flows:v1', 'market:cot:v1'].map(payload) as [unknown, unknown, unknown, unknown];
+    assert.doesNotMatch(buildGoldMarket(...full, input('gold'))!, /other investors' moves/);
+  });
+
   it('food prices: a country it does not track is told so, with the world index beside it', () => {
     const args = ['consumer-prices:overview:ae', 'consumer-prices:movers:ae:30d', 'economic:fao-ffpi:v1'].map(payload) as [unknown, unknown, unknown];
     const egypt = buildConsumerPrices(...args, input('Have food prices gone up in Egypt?'))!;
