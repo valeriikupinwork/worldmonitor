@@ -697,7 +697,7 @@ describe('router-only blocks from a production snapshot', () => {
         geoStation('Bern-Bollwerk', 'CH', 46.95, 7.44, 45),
         geoStation('Bonn', 'DE', 50.73, 7.1, 52),
         geoStation('Graz', 'AT', 47.07, 15.44, 61),
-        geoStation('Lodz', 'PL', 51.77, 19.47, 88),
+        geoStation('Łódź Centrum', 'PL', 51.77, 19.47, 88),
         geoStation('Reno', 'US', 39.53, -119.81, 55),
         geoStation('Shinjuku', 'JP', 35.69, 139.7, 70),
         geoStation('London Marylebone Road', 'GB', 51.52, -0.15, 65),
@@ -722,16 +722,17 @@ describe('router-only blocks from a production snapshot', () => {
       ['What is the air quality in Bern?', 'Bern-Bollwerk, Switzerland: AQI 45'],
       ['What is the air quality in Bonn?', 'Bonn, Germany: AQI 52'],
       ['What is the air quality in Graz?', 'Graz, Austria: AQI 61'],
-      ['What is the air quality in Łódź?', 'Lodz, Poland: AQI 88'],
+      ['What is the air quality in Łódź?', 'Łódź Centrum, Poland: AQI 88'],
       ['What is the air quality in Reno?', 'Reno, United States: AQI 55'],
     ]) {
       const text = buildAirQuality(feed, input(question))!;
       assert.match(text, new RegExp(`\\nStations matching the question first, then the highest readings worldwide:\\n- ${expected}, `), question);
+      assert.doesNotMatch(text, /\(near Lodz\)/, question);
     }
 
     // A station named after a neighborhood still matches its city by coordinates and is tagged so fallback rows stay distinct.
     const tokyo = buildAirQuality(feed, input('What is the air quality in Tokyo?'))!;
-    assert.match(tokyo, /\nStations matching the question first, then the highest readings worldwide:\n- Shinjuku, Japan: AQI 70, [^\n]* \(near Tokyo\)\n- HighStation11, Nepal: AQI 411, [^\n]*(?! \(near Tokyo\))/);
+    assert.match(tokyo, /\nStations matching the question first, then the highest readings worldwide:\n- Shinjuku, Japan: AQI 70, [^\n]* \(near Tokyo\)\n- HighStation11, Nepal: AQI 411, /);
     assert.doesNotMatch(tokyo, /HighStation11[^\n]*\(near Tokyo\)/);
 
     // A country or adjacent subnational qualifier disambiguates multi-country city names.

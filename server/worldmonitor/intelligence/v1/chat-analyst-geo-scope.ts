@@ -482,7 +482,7 @@ const CITY_LOOKUP_EXCLUDED = new Set([
   'tamale', 'tanga', 'tartar', 'tyre', 'warder',
 ]);
 
-function normalizeCityKey(text: string): string {
+export function normalizeCityKey(text: string): string {
   return text
     .toLowerCase()
     .replace(/[ıəǝøłđðħ]/g, (letter) => BASE_LETTERS[letter]!)

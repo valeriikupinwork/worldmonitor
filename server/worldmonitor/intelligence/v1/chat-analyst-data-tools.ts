@@ -43,7 +43,7 @@ import {
   type Row,
 } from './chat-analyst-datasets';
 import { haversineKm } from '../../../../shared/geo-distance.js';
-import { resolveGeoCities, type GeoCity } from './chat-analyst-geo-scope';
+import { normalizeCityKey, resolveGeoCities, type GeoCity } from './chat-analyst-geo-scope';
 import { normalizePhrase } from './chat-analyst-vocabulary';
 
 // ── Shared row helpers ───────────────────────────────────────────────────────
@@ -240,7 +240,8 @@ export function buildAirQuality(data: unknown, input: DatasetBuildInput): string
     const near = nearCityByStation.get(s);
     if (!near) return '';
     const cityLabel = clean(near.name, 40);
-    if (!cityLabel || normalizePhrase(clean(s.city, 60)).includes(normalizePhrase(cityLabel))) return '';
+    const cityKey = normalizeCityKey(cityLabel);
+    if (!cityKey || ` ${normalizeCityKey(clean(s.city, 60))} `.includes(` ${cityKey} `)) return '';
     return ` (near ${cityLabel})`;
   };
   const stationLine = (s: Row) => `- ${stationName(s)}${(codes && codes.size === 1) || !countryName(s.country_code) ? '' : `, ${countryName(s.country_code)}`}: `
