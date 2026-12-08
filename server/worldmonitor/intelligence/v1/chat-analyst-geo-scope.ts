@@ -544,11 +544,9 @@ export function resolveGeoCities(query: string, scope?: GeoScope | null): GeoCit
     ])
     : null;
   const index = cityIndex();
-  const out: GeoCity[] = [];
-  const seen = new Set<string>();
-  let matchedPhrases = 0;
+  const matches: Array<{ start: number; end: number; candidates: readonly GeoCity[] }> = [];
 
-  for (let i = 0; i < tokens.length && matchedPhrases < MAX_SCOPE_CITIES;) {
+  for (let i = 0; i < tokens.length && matches.length < MAX_SCOPE_CITIES * 2;) {
     let consumed = 0;
     for (let n = Math.min(MAX_PHRASE_TOKENS, tokens.length - i); n >= 1; n -= 1) {
       const raw = tokens.slice(i, i + n);
@@ -560,18 +558,37 @@ export function resolveGeoCities(query: string, scope?: GeoScope | null): GeoCit
       const candidates = index.get(phrase);
       if (!candidates) continue;
       const filtered = scopedCodes ? candidates.filter((c) => scopedCodes.has(c.countryCode)) : candidates;
-      for (const place of filtered) {
-        const key = `${place.countryCode}:${place.lat}:${place.lng}`;
-        if (!seen.has(key)) {
-          seen.add(key);
-          out.push(place);
-        }
-      }
-      if (filtered.length > 0) matchedPhrases += 1;
+      if (filtered.length > 0) matches.push({ start: i, end: i + n, candidates: filtered });
       consumed = n;
       break;
     }
     i += consumed || 1;
+  }
+
+  const out: GeoCity[] = [];
+  const seen = new Set<string>();
+  let matchedPhrases = 0;
+  for (let k = 0; k < matches.length && matchedPhrases < MAX_SCOPE_CITIES; k += 1) {
+    let candidates = matches[k]!.candidates;
+    const next = matches[k + 1];
+    // An immediately adjacent place ("London, Ontario") that narrows a multi-country
+    // city acts as its qualifier rather than a second city lookup.
+    if (next && matches[k]!.end === next.start) {
+      const nextCountries = new Set(next.candidates.map((c) => c.countryCode));
+      const narrowed = candidates.filter((c) => nextCountries.has(c.countryCode));
+      if (narrowed.length > 0 && narrowed.length < candidates.length) {
+        candidates = narrowed;
+        k += 1;
+      }
+    }
+    for (const place of candidates) {
+      const key = `${place.countryCode}:${place.lat}:${place.lng}`;
+      if (!seen.has(key)) {
+        seen.add(key);
+        out.push(place);
+      }
+    }
+    matchedPhrases += 1;
   }
   return out;
 }

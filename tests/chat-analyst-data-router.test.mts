@@ -702,6 +702,7 @@ describe('router-only blocks from a production snapshot', () => {
         geoStation('Shinjuku', 'JP', 35.69, 139.7, 70),
         geoStation('London Marylebone Road', 'GB', 51.52, -0.15, 65),
         geoStation('London South', 'CA', 42.96, -81.25, 42),
+        geoStation('Ontario Civic', 'US', 34.06, -117.65, 80),
         geoStation('Metro Station', 'ID', -5.11, 105.31, 95),
         geoStation('Sale Center', 'MA', 34.04, -6.82, 85),
         geoStation('Armenia Centro', 'CO', 4.53, -75.68, 92),
@@ -729,10 +730,13 @@ describe('router-only blocks from a production snapshot', () => {
     const tokyo = buildAirQuality(feed, input('What is the air quality in Tokyo?'))!;
     assert.match(tokyo, /\nStations matching the question first, then the highest readings worldwide:\n- Shinjuku, Japan: AQI 70, /);
 
-    // A country scope disambiguates multi-country city names.
+    // A country or adjacent subnational qualifier disambiguates multi-country city names.
     const londonCa = buildAirQuality(feed, input('What is the air quality in London, Canada?'))!;
     assert.match(londonCa, /\nIn Canada: 1 stations [^\n]*Stations matching the question first, then the highest readings:\n- London South: AQI 42, /);
     assert.doesNotMatch(londonCa, /Marylebone/);
+    const londonOn = buildAirQuality(feed, input('What is the air quality in London, Ontario?'))!;
+    assert.match(londonOn, /\nStations matching the question first, then the highest readings worldwide:\n- London South, Canada: AQI 42, [^\n]*\n- HighStation11, Nepal: AQI 411, /);
+    assert.doesNotMatch(londonOn, /Marylebone|Ontario Civic/);
 
     // Plain English words ("metro", "sale") and country names ("Armenia") do not trigger city matches.
     const metro = buildAirQuality(feed, input('How is air quality in metro areas today?'))!;
