@@ -1630,7 +1630,13 @@ function jodiBalanceLines(label: string, jodi: Row): string[] {
   const month = clean(jodi.dataMonth, 7) || 'month not given';
   const figure = (v: unknown) => (num(v) !== null ? `${int(num(v)!)} kb/d` : 'not reported');
   const products = ['gasoline', 'diesel', 'jet', 'fuelOil', 'lpg', 'naphtha'].map((id) => (isRow(jodi[id]) ? jodi[id] as Row : {}));
-  const sum = (field: string) => products.reduce((total, p) => total + (num(p[field]) ?? 0), 0);
+  // A product JODI did not report is null, not zero: a sum over fewer than six says how many it covers.
+  const sum = (field: string) => {
+    const reported = products.flatMap((p) => (num(p[field]) !== null ? [num(p[field])!] : []));
+    if (reported.length === 0) return 'not reported';
+    const total = `${int(reported.reduce((a, b) => a + b, 0))} kb/d`;
+    return reported.length === products.length ? total : `${total} from the ${reported.length} of ${products.length} products that reported it`;
+  };
   const imports = num(crude.importsKbd);
   const exports = num(crude.exportsKbd);
   // With both sides reported the difference is stated: imports above exports were read as a net exporter.
@@ -1639,7 +1645,7 @@ function jodiBalanceLines(label: string, jodi: Row): string[] {
     : '';
   return [
     `${label}, its own report to JODI for ${month}: crude oil imports ${figure(crude.importsKbd)}, crude exports ${figure(crude.exportsKbd)}${net}, crude production ${figure(crude.productionKbd)}, refinery intake ${figure(crude.refineryIntakeKbd)}.`,
-    `${label}, six main refined products together for ${month}: demand ${int(sum('demandKbd'))} kb/d, imports ${int(sum('importsKbd'))} kb/d, exports ${int(sum('exportsKbd'))} kb/d.`,
+    `${label}, six main refined products together for ${month}: demand ${sum('demandKbd')}, imports ${sum('importsKbd')}, exports ${sum('exportsKbd')}.`,
   ];
 }
 
@@ -1711,9 +1717,21 @@ const DEPENDENCY_COMMODITY_PHRASES: Readonly<Record<string, readonly string[]>> 
 };
 const DEPENDENCY_ENERGY = ['crude oil', 'liquefied natural gas', 'refined petroleum'];
 
-/** The chokepoints a question names, in the table's order. */
+/** An alias two chokepoints share, such as "red sea" for Suez and Bab el-Mandeb, names neither of them. */
+function isSharedAlias(alias: string): boolean {
+  return CHOKEPOINTS.filter((c) => c.aliases.includes(alias)).length > 1;
+}
+
+/** The chokepoints a question names by their own name or an alias no other chokepoint has, in the table's order. */
+function outrightChokepoints(question: string): ChokepointName[] {
+  return CHOKEPOINTS.filter((c) => [normalizePhrase(c.name), ...c.aliases.filter((a) => !isSharedAlias(a))].some((p) => question.includes(` ${p} `)));
+}
+
+/** The chokepoints a question names outright, then those it reaches only through a shared alias. */
 function questionChokepoints(question: string): ChokepointName[] {
-  return CHOKEPOINTS.filter((c) => [normalizePhrase(c.name), ...c.aliases].some((p) => question.includes(` ${p} `)));
+  const outright = outrightChokepoints(question);
+  const shared = CHOKEPOINTS.filter((c) => !outright.includes(c) && c.aliases.some((a) => isSharedAlias(a) && question.includes(` ${a} `)));
+  return [...outright, ...shared];
 }
 
 function percent(share: number): string {
@@ -1761,7 +1779,11 @@ export function buildChokepointDependencies(payloads: readonly unknown[], input:
   const asked = commodities.filter((name) => [normalizePhrase(name), ...(DEPENDENCY_COMMODITY_PHRASES[normalizePhrase(name)] ?? [])].some((p) => input.question.includes(` ${p} `)));
   if (codes) {
     if (inScope.length === 0) {
-      lines.push(`No row for ${scopeLabel(input.scope!)}: the model routes none of its tracked imports through ${target.name}.`);
+      // A row loses its figure when its inputs are missing or its provider bars republishing. That is not a share of zero.
+      const hidden = all.filter((d) => codes.has(d.countryIso2)).length;
+      lines.push(hidden > 0
+        ? `${scopeLabel(input.scope!)}: ${int(hidden)} ${hidden === 1 ? 'row' : 'rows'} with no figure that can be shown, so how much of its imports goes through ${target.name} is not known here. That is not a share of zero.`
+        : `No row for ${scopeLabel(input.scope!)}: the model routes none of its tracked imports through ${target.name}.`);
       return lines.join('\n');
     }
     const wanted = asked.length ? inScope.filter((d) => asked.includes(commodity(d))) : inScope;
@@ -1949,7 +1971,8 @@ function shockDisruptionPct(question: string): number {
  * question the user did not ask.
  */
 export async function computeEnergyShock(input: DatasetSourceInput): Promise<ShockResult> {
-  const chokepoint = questionChokepoints(input.question).find((c) => SHOCK_CHOKEPOINT_IDS.has(c.id)) ?? null;
+  // "The Red Sea" covers Suez and Bab el-Mandeb, so it alone runs neither: a scenario for the wrong route reads as an answer.
+  const chokepoint = outrightChokepoints(input.question).find((c) => SHOCK_CHOKEPOINT_IDS.has(c.id)) ?? null;
   const countries = input.scope?.countries.slice(0, MAX_SHOCK_COUNTRIES) ?? [];
   const disruptionPct = shockDisruptionPct(input.question);
   if (!chokepoint || countries.length === 0) return { chokepoint: chokepoint?.name ?? null, disruptionPct, scenarios: [] };

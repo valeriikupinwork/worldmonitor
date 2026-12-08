@@ -1367,7 +1367,8 @@ export async function loadAnalystDatasetBlocks(input: LoadDatasetBlocksInput): P
   const nowMs = input.nowMs ?? Date.now();
   const read = input.read ?? readDataset;
   const scope = input.scope && hasGeoScope(input.scope) ? input.scope : null;
-  const question = ` ${normalizePhrase(input.question)} `;
+  // normalizePhrase drops punctuation, and "a 40% closure" would lose the unit that makes 40 a share.
+  const question = ` ${normalizePhrase(input.question.replace(/%/g, ' percent '))} `;
 
   const requested = [...(input.ids ?? []).flatMap((id) => DATASET_BY_ID.get(id) ?? []), ...(input.defs ?? [])];
   const defs = [...new Map(requested.map((def) => [def.id, def])).values()].filter((def) => datasetApplies(def, scope));
