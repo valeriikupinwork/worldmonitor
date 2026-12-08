@@ -2535,6 +2535,93 @@ export default defineSchema({
     .index("by_webhookEventId", ["webhookEventId"])
     .index("by_broadcast_event", ["broadcastId", "eventType"]),
 
+  // Self-managed `/emails/batch` broadcast runner state (#12158).
+  // Replaces Resend Marketing Segments/Broadcasts with bounded Convex paging,
+  // durable per-chunk membership + deterministic Idempotency-Key, <= 3 req/s
+  // pacing, and mid-wave manual stop + bounce/complaint kill gate.
+  batchBroadcastRuns: defineTable({
+    runId: v.string(),
+    campaignId: v.string(),
+    waveId: v.string(),
+    source: v.union(v.literal("registrations"), v.literal("users")),
+    status: v.union(
+      v.literal("queued"),
+      v.literal("sending"),
+      v.literal("paused"),
+      v.literal("stopped"),
+      v.literal("killed"),
+      v.literal("completed"),
+      v.literal("failed"),
+    ),
+    stopRequested: v.boolean(),
+    stopReason: v.optional(v.string()),
+    from: v.string(),
+    replyTo: v.string(),
+    subject: v.string(),
+    htmlTemplate: v.string(),
+    textTemplate: v.string(),
+    physicalAddress: v.string(),
+    chunkSize: v.number(),
+    pacingMs: v.number(),
+    killGateCheckIntervalChunks: v.number(),
+    bounceKillThreshold: v.number(),
+    complaintKillThreshold: v.number(),
+    nextChunkIndex: v.number(),
+    sourceCursor: v.optional(v.string()),
+    sourceExhausted: v.boolean(),
+    maxRecipients: v.optional(v.number()),
+    sentCount: v.number(),
+    skippedInvalidCount: v.number(),
+    skippedSuppressedCount: v.number(),
+    skippedDeletingCount: v.number(),
+    skippedDuplicateCount: v.number(),
+    rejectedCount: v.number(),
+    chunksProcessed: v.number(),
+    killGateReason: v.optional(v.string()),
+    lastError: v.optional(v.string()),
+    createdAt: v.number(),
+    updatedAt: v.number(),
+  })
+    .index("by_runId", ["runId"])
+    .index("by_campaign_wave", ["campaignId", "waveId"])
+    .index("by_status", ["status"]),
+
+  batchBroadcastChunks: defineTable({
+    runId: v.string(),
+    chunkIndex: v.number(),
+    idempotencyKey: v.string(),
+    status: v.union(
+      v.literal("pending"),
+      v.literal("sent"),
+      v.literal("partial"),
+      v.literal("failed"),
+    ),
+    recipients: v.array(
+      v.object({
+        normalizedEmail: v.string(),
+        targetType: v.union(v.literal("user"), v.literal("registration")),
+        targetId: v.string(),
+      }),
+    ),
+    sentCount: v.number(),
+    rejectedCount: v.number(),
+    recheckSeq: v.optional(v.number()),
+    createdAt: v.number(),
+    completedAt: v.optional(v.number()),
+  })
+    .index("by_runId_chunkIndex", ["runId", "chunkIndex"])
+    .index("by_runId_status", ["runId", "status"]),
+
+  batchBroadcastStamps: defineTable({
+    campaignId: v.string(),
+    normalizedEmail: v.string(),
+    waveId: v.string(),
+    runId: v.string(),
+    sentAt: v.number(),
+  })
+    .index("by_campaign_email", ["campaignId", "normalizedEmail"])
+    .index("by_runId", ["runId"]),
+
   // Pre-seeded, document-backed serialization point for `intelHistory.append`.
   //
   // Convex does not treat an empty `by_dedupeKey` index range as a conflict
