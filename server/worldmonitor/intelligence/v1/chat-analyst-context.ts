@@ -47,7 +47,7 @@ import { buildWatchedSiteImagery, type SiteImageryBlock } from './chat-analyst-s
 import { hasGeoScope, matchPlaces, resolveGeoScope, scopeMacroRegions, type GeoScope } from './chat-analyst-geo-scope';
 import { dropGenericQuestionWords, isSameStory, normalizeRetrievalQuery, retrievalKeywordVariants, toStory, type Story } from './chat-analyst-retrieval';
 import { stripSourceSuffix } from '../../../../shared/headline-words';
-import { countryName, followUpSubjectIndex, isPlaceOnlyFollowUp, resolveDatasetIntents, routingQuestion, type AnalystDatasetBlock } from './chat-analyst-datasets';
+import { followUpSubjectIndex, isPlaceOnlyFollowUp, resolveDatasetIntents, routingQuestion, type AnalystDatasetBlock } from './chat-analyst-datasets';
 import { loadDatasetBlocksWithRoute, routeDataTools, type DataRoute } from './chat-analyst-data-router';
 import { loadAnalystStockTechnicals, type StockHistoryFetcher } from './chat-analyst-stock-technicals';
 import { resolveRetrievalQueries } from './chat-analyst-query-translate';
@@ -1058,27 +1058,7 @@ function buildSpotCommodityLine(commodities: unknown, symbol: string, label: str
   return `${label}: ${unit}${price.toFixed(2)}${denominator} (${sign}${change.toFixed(2)}% today)`;
 }
 
-const EU_GAS_STORAGE_KEY = 'economic:eu-gas-storage:v1';
-
-/** The fill level of the European Union as a whole: the Gas Infrastructure Europe aggregate the dashboard shows. */
-async function buildEuGasStorageLine(): Promise<string | undefined> {
-  try {
-    const data = await getCachedJson(EU_GAS_STORAGE_KEY, true);
-    if (!data || typeof data !== 'object') return undefined;
-    const d = data as Record<string, unknown>;
-    if (d.unavailable || typeof d.fillPct !== 'number' || !(d.fillPct > 0)) return undefined;
-    const day = /^\d{4}-\d{2}-\d{2}$/.test(safeStr(d.updatedAt)) ? ` on ${safeStr(d.updatedAt)}` : '';
-    const change = typeof d.fillPctChange1d === 'number' && Number.isFinite(d.fillPctChange1d) && d.fillPctChange1d !== 0
-      ? `, ${d.fillPctChange1d > 0 ? 'up' : 'down'} ${Math.abs(d.fillPctChange1d).toFixed(2)} points on the day`
-      : '';
-    const trend = sanitizeForPromptLine(safeStr(d.trend));
-    return `European Union as a whole: ${d.fillPct.toFixed(1)}% full${day}${change}${trend ? ` (${trend})` : ''}.`;
-  } catch {
-    return undefined;
-  }
-}
-
-async function buildLowestGasStorageLine(): Promise<string | undefined> {
+async function buildGasStorage(): Promise<string | undefined> {
   try {
     const countries = await getCachedJson(GAS_STORAGE_COUNTRIES_KEY, true);
     if (!Array.isArray(countries) || countries.length === 0) return undefined;
@@ -1107,20 +1087,11 @@ async function buildLowestGasStorageLine(): Promise<string | undefined> {
     );
     if (entries.length === 0) return undefined;
     const sorted = entries.sort((a, b) => a.fillPct - b.fillPct).slice(0, 5);
-    // The source is Gas Infrastructure Europe. A bare code let Slovakia's SK be read as South Korea.
-    const parts = sorted.map((e) => `${countryName(e.iso2)} ${e.fillPct.toFixed(1)}%${e.trend ? ` (${e.trend})` : ''}`);
-    return `Lowest fill among European countries: ${parts.join(' | ')}`;
+    const parts = sorted.map((e) => `${e.iso2}: ${e.fillPct.toFixed(1)}%${e.trend ? ` (${e.trend})` : ''}`);
+    return parts.join(' | ');
   } catch {
     return undefined;
   }
-}
-
-async function buildGasStorage(): Promise<string | undefined> {
-  const [eu, lowest] = await Promise.all([buildEuGasStorageLine(), buildLowestGasStorageLine()]);
-  if (!lowest) return eu;
-  // Five countries alone were given as the answer to "how full is EU gas storage", so the missing level is said.
-  // One line: a test pins that this section never carries a line break from a seeded string.
-  return `${eu ?? 'No fill level for the European Union as a whole loaded for this answer.'} ${lowest}`;
 }
 
 async function buildElectricityPrices(): Promise<string | undefined> {
